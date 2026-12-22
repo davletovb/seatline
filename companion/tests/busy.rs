@@ -71,3 +71,140 @@ fn a_client_over_the_connection_limit_is_told_the_broker_is_busy() {
     drop(broker);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[allow(clippy::disallowed_methods)] // Exercise the installed binary, never provider execution.
+fn authorized_root(apps: &[&str]) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "seatline-busy-{}",
+        &config::random_token().unwrap()[..12]
+    ));
+    for app in apps {
+        let authorized = Command::new(env!("CARGO_BIN_EXE_seatline-companion"))
+            .env("SEATLINE_DATA_DIR", &root)
+            .args(["authorize", app, "codex"])
+            .output()
+            .unwrap();
+        assert!(authorized.status.success());
+    }
+    root
+}
+
+/// Connects and authenticates as `app`; the broker's first word, if any.
+async fn join(root: &std::path::Path, app: &str) -> (Stream, String) {
+    let grant = config::load_grant(root, app).unwrap();
+    let mut stream = None;
+    for _ in 0..100 {
+        if let Ok(connected) = Stream::connect(client::socket_name(root).unwrap()).await {
+            stream = Some(connected);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut stream = stream.expect("broker listening");
+    let hello = serde_json::json!({"version":1,"app":app,"token":grant.token});
+    let _ = wire::write_frame(&mut stream, &hello).await;
+    let word = tokio::time::timeout(Duration::from_secs(5), wire::read_frame(&mut stream))
+        .await
+        .expect("the broker must answer")
+        .map(|frame| frame["type"].as_str().unwrap_or_default().to_owned())
+        .unwrap_or_default();
+    (stream, word)
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // Exercise the installed binary, never provider execution.
+fn one_app_cannot_take_every_connection() {
+    let root = authorized_root(&["greedy_app", "other_app"]);
+    let broker = Broker(
+        Command::new(env!("CARGO_BIN_EXE_seatline-companion"))
+            .env("SEATLINE_DATA_DIR", &root)
+            .arg("serve")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut held = Vec::new();
+        for _ in 0..24 {
+            let (stream, word) = join(&root, "greedy_app").await;
+            assert_eq!(word, "ready");
+            held.push(stream);
+        }
+        assert_eq!(join(&root, "greedy_app").await.1, "busy");
+        let (_other, word) = join(&root, "other_app").await;
+        assert_eq!(word, "ready", "another app was locked out");
+
+        // A connection it gives up is its to use again.
+        held.pop();
+        let mut word = String::new();
+        for _ in 0..50 {
+            let (stream, said) = join(&root, "greedy_app").await;
+            word = said;
+            if word == "ready" {
+                held.push(stream);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(word, "ready");
+    });
+    drop(broker);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Running out of file descriptors must not end the broker, and with it what
+/// every app has running.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)] // Exercise the installed binary, never provider execution.
+fn a_flood_of_connections_does_not_end_the_broker() {
+    let root = authorized_root(&["test_app"]);
+    let mut broker = Broker(
+        Command::new("/bin/sh")
+            .args(["-c", "ulimit -n 48; exec \"$0\" serve"])
+            .arg(env!("CARGO_BIN_EXE_seatline-companion"))
+            .env("SEATLINE_DATA_DIR", &root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (first, word) = join(&root, "test_app").await;
+        assert_eq!(word, "ready");
+        let mut flood = Vec::new();
+        for _ in 0..100 {
+            let connecting = Stream::connect(client::socket_name(&root).unwrap());
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_millis(20), connecting).await
+            {
+                flood.push(stream);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(broker.0.try_wait().unwrap().is_none(), "the broker ended");
+        drop(flood);
+        let mut word = String::new();
+        for _ in 0..50 {
+            word = join(&root, "test_app").await.1;
+            if word == "ready" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(word, "ready", "the broker takes no more connections");
+        drop(first);
+    });
+    drop(broker);
+    let _ = std::fs::remove_dir_all(root);
+}

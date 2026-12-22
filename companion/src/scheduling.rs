@@ -71,6 +71,10 @@ pub struct Policy {
     /// the provider's own configuration in charge keeps them. Not a scheduling
     /// limit: it lives here because this is the owner's one broker-wide file.
     pub claude_isolation: bool,
+    /// Start Codex with its own usage analytics off, which it otherwise uploads
+    /// after each answer before the turn can end. Off by default: what Codex
+    /// reports is the owner's to decide.
+    pub codex_skip_usage_upload: bool,
 }
 
 impl Default for Policy {
@@ -84,6 +88,7 @@ impl Default for Policy {
             interactive_burst: 3,
             queue_timeout_ms: 30_000,
             claude_isolation: false,
+            codex_skip_usage_upload: false,
         }
     }
 }
@@ -123,6 +128,10 @@ impl Policy {
             ("interactive_burst", self.interactive_burst as u64),
             ("queue_timeout_ms", self.queue_timeout_ms),
             ("claude_isolation", u64::from(self.claude_isolation)),
+            (
+                "codex_skip_usage_upload",
+                u64::from(self.codex_skip_usage_upload),
+            ),
             ("ledger_capacity", crate::ledger::CAPACITY as u64),
             ("cleanup_workers", 2),
             ("cleanup_capacity", 32),
@@ -212,6 +221,15 @@ mod tests {
             let policy: Policy = serde_json::from_value(serde_json::json!({field: 3})).unwrap();
             assert!(policy.validate().is_err(), "{field}");
         }
+    }
+
+    #[test]
+    fn codex_uploads_its_usage_unless_the_owner_says_otherwise() {
+        assert!(!Policy::default().codex_skip_usage_upload);
+        assert_eq!(Policy::default().limits()["codex_skip_usage_upload"], 0);
+        let on: Policy = serde_json::from_str(r#"{"codex_skip_usage_upload":true}"#).unwrap();
+        assert!(on.validate().is_ok());
+        assert_eq!(on.limits()["codex_skip_usage_upload"], 1);
     }
 
     #[test]

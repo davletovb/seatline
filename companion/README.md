@@ -37,7 +37,9 @@ bare `https://` website origins, and the options `--relay=ORIGIN`,
 `--cache-title=TITLE` and `--allow-provider-default`. Anything else, including
 an `http://` origin or an origin with a path, is an error, so a typo cannot
 silently authorize nothing. Reauthorizing replaces the app's whole grant, so
-repeat every origin and option you still want.
+repeat every origin and option you still want; `authorize` names whatever the new
+grant no longer allows. `seatline-companion list` shows every app's grant and
+linked browsers, without any credential or key.
 
 Apps may not ask for the provider's own tool configuration (`tools:
 "provider_default"`) unless `--allow-provider-default` is given; without it the
@@ -54,6 +56,12 @@ removed after a minute, so the link never appears in a process list.
 The helper reconnects with growing delays (1 s up to 60 s) and stops when the
 pairing cannot work any more: the relay refuses it (HTTP 401/403/404/410 or a
 1008 close, as for an expired pairing), or the app is revoked or reauthorized.
+A stored link outlives 401, 403 and 404, which a proxy or a relay being replaced
+can also answer: it is tried again every minute and ends only after a day of
+them. A relay that knows a pairing is gone should answer 410 or close with 1008.
+A message from the website may be as long as any request to the broker (1 MiB
+before encryption, so about 1.4 MB on the wire, if the relay takes that much);
+a longer one ends the connection with close code 1009.
 It sends `{"type":"ping"}` every 25 s once authenticated and treats 75 s
 without any frame as a dead link, so a relay must answer `ping` with
 `{"type":"pong"}`. A relay otherwise only has to forward `data` envelopes
@@ -141,8 +149,8 @@ Chrome uses `com.seatline.host`; the registry selects the app by its exact
 extension origin. Product-specific adapters remain in their own repositories.
 `register-native` is an optional compatibility adapter for a product's existing
 native protocol. Apps using the neutral protocol need no native adapter.
-`revoke APP` removes authorization, closes active requests, and frees the app's
-stored sessions. Reauthorizing an app rotates its credentials and resets any
+`revoke APP` removes authorization, closes active requests, frees the app's
+stored sessions, and deletes its linked browsers' credentials and keys. Reauthorizing an app rotates its credentials and resets any
 compatibility adapter registration; a running `pair` for it stops and asks you
 to pair again.
 
@@ -155,7 +163,7 @@ session tokens replace raw provider handles and cannot cross app/provider scope.
 
 The limits are 8 running operations, 2 per app and 2 per provider (an owner can raise
 these two, up to 8, in `scheduling.json`; see `docs/shared-hub-and-scheduling.md`), 64 queued
-requests (8 per app), 32 connections, 2,000 stored sessions per app (10,000 in
+requests (8 per app), 32 connections (24 per app), 2,000 stored sessions per app (10,000 in
 all), and 15 minutes per turn. Output is bounded; slow/disconnected clients are
 cancelled. The broker never waits for a client: output its connection cannot
 take yet waits in the broker, in order, with adjacent text of one request
@@ -308,6 +316,16 @@ instead of waiting for it; end that one process by hand once (macOS and Linux:
 `pkill -f "seatline-companion serve"`; Windows: end `seatline-companion.exe` in Task
 Manager). Native-host processes that Chrome started for extensions are separate
 from the broker and keep running until Chrome closes their port.
+
+## Codex's usage upload
+
+Codex uploads its own usage analytics after each answer, before it exits, and a
+turn that keeps its conversation ends only when Codex has exited. On a network
+where that upload fails slowly, this took over four seconds. With
+`"codex_skip_usage_upload": true` in `scheduling.json` (read when the broker
+starts) Codex runs with `analytics.enabled=false`. It is off by default, because
+whether Codex reports its usage is the owner's to decide. A metrics exporter set
+up in Codex's own `[otel]` settings is not touched.
 
 ## Claude launch isolation
 

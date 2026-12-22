@@ -289,6 +289,8 @@ async fn a_lost_repeated_or_replayed_frame_ends_the_connection_and_the_next_hand
         backoff_start: Duration::from_millis(30),
         backoff_max: Duration::from_millis(100),
         stable_after: Duration::from_secs(30),
+        refused_for: Duration::ZERO,
+        refused_backoff: Duration::from_millis(100),
     };
     let helper_root = root.clone();
     let helper = tokio::spawn(async move {

@@ -70,6 +70,25 @@ pub fn running(root: &Path) -> io::Result<bool> {
     }
 }
 
+/// Whether the broker of this data directory is the one listening.
+///
+/// On Windows anyone on the computer can create a pipe of any name that is free,
+/// so while no broker runs another user could answer in its place and be sent
+/// app tokens and prompts. They can't touch this directory. A broker holds the
+/// lock for as long as it lives, removes an earlier token before it listens,
+/// publishes its own once the pipe is its own, and spoils it before it lets the
+/// pipe go: with both in place, the pipe is the broker's.
+pub fn listening(root: &Path) -> bool {
+    std::fs::read_to_string(root.join(TOKEN_FILE)).is_ok_and(|token| token.trim().len() == 64)
+        && running(root).unwrap_or(false)
+}
+
+/// Says that the broker is about to stop listening. The file stays, so that
+/// `stop` can tell a broker that is leaving from one that never knew `stop`.
+pub fn leaving(root: &Path) {
+    let _ = config::write_private(&root.join(TOKEN_FILE), b"leaving");
+}
+
 /// Whether `frame` is a request to stop the broker holding `token`.
 pub fn is_stop(frame: &Value, token: &str) -> bool {
     frame["version"] == PROTOCOL_VERSION
@@ -177,3 +196,30 @@ async fn ask(root: &Path, token: &str) -> Asked {
 pub const UNANSWERED: &str = "A Seatline is running that cannot be asked to stop (it was started by a version without `stop`). \
 End it once yourself: on macOS or Linux run `pkill -f \"seatline-companion serve\"`; on Windows end seatline-companion.exe in Task Manager. \
 Later versions stop with `seatline-companion stop`.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_running_broker_that_published_its_token_counts_as_listening() {
+        let root = std::env::temp_dir().join(format!(
+            "seatline-listening-{}",
+            &config::random_token().unwrap()[..12]
+        ));
+        assert!(!listening(&root), "no broker has ever run");
+        // A token a killed broker left behind.
+        publish(&root).unwrap();
+        assert!(!listening(&root), "nothing holds the lock");
+        // A broker that has just started removes that before it listens.
+        let lock = config::lock(&root, "broker.lock").unwrap();
+        withdraw(&root);
+        assert!(!listening(&root), "it does not listen yet");
+        publish(&root).unwrap();
+        assert!(listening(&root));
+        leaving(&root);
+        assert!(!listening(&root), "it has let the pipe go");
+        drop(lock);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

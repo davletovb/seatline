@@ -341,3 +341,29 @@ fn failed_unparseable_or_timed_out_codex_version_fails_closed_without_caching() 
         );
     }
 }
+
+#[test]
+fn a_fresh_sign_in_check_does_not_ask_the_version_again() {
+    use seatline_core::readiness::Freshness;
+    let _fixture = fixture_lifetime();
+    let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+    replace_codex_executable(&codex, 1);
+    let ready = seatline_providers::readiness::Ready::new(context_adapter(&codex));
+    for text in ["first", "second", "third"] {
+        let updates = run_to_end(
+            ready
+                .send_with_readiness(tool_free(text), Freshness::Fresh)
+                .as_mut(),
+        );
+        assert_eq!(updates.last(), Some(&Update::Completed), "{updates:?}");
+    }
+    assert_eq!(version_checks(&codex), 1);
+    // A replaced Codex is asked, and so is every one after an explicit
+    // invalidation.
+    replace_codex_executable(&codex, 2);
+    run_to_end(ready.send(tool_free("replaced")).as_mut());
+    assert_eq!(version_checks(&codex), 2);
+    ready.invalidate_readiness();
+    run_to_end(ready.send(tool_free("invalidated")).as_mut());
+    assert_eq!(version_checks(&codex), 3);
+}

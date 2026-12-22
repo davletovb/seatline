@@ -266,6 +266,7 @@ pub struct Codex {
     launch: Rc<Launch>,
     limits: Limits,
     version_support: Rc<VersionSupport>,
+    skip_usage_upload: bool,
 }
 
 impl Codex {
@@ -288,6 +289,7 @@ impl Codex {
             launch: Rc::new(Launch::new(work_dir, std::env::vars_os().collect())),
             limits: LIMITS,
             version_support: Rc::new(VersionSupport::new()),
+            skip_usage_upload: false,
         }
     }
 
@@ -302,6 +304,16 @@ impl Codex {
             self.launch.work_dir.clone(),
             host.into_iter().collect(),
         ));
+        self
+    }
+
+    /// Starts Codex with its own usage analytics off (`analytics.enabled=false`),
+    /// which it otherwise uploads after the answer and before it exits, holding
+    /// up the end of the turn. Off unless asked for: whether Codex reports its
+    /// usage is the user's to decide.
+    #[must_use]
+    pub fn without_usage_upload(mut self, enabled: bool) -> Self {
+        self.skip_usage_upload = enabled;
         self
     }
 
@@ -362,6 +374,13 @@ impl Provider for Codex {
     fn invalidate_readiness(&self) {
         self.search.invalidate();
         self.version_support.forget();
+    }
+
+    /// Keeps the version, which holds for as long as the executable's
+    /// [`FileStamp`] does: asking again would start Codex once more before the
+    /// next restricted turn.
+    fn refresh_readiness(&self) {
+        self.search.invalidate();
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -455,6 +474,7 @@ impl Provider for Codex {
             disable_agents: restrict_tools,
             ignore_rules: false,
             servers: Vec::new(),
+            skip_usage_upload: self.skip_usage_upload,
             version_rechecks: 0,
             context_turn: request.tools == ToolPolicy::None,
             native_search: request.tools == ToolPolicy::NativeWebSearch,
@@ -948,6 +968,7 @@ struct Turn {
     ignore_rules: bool,
     /// The tool servers Codex would start, each switched off for this turn.
     servers: Vec<String>,
+    skip_usage_upload: bool,
     /// Bounds re-checking `--version` if the executable is replaced mid-probe.
     version_rechecks: u8,
     /// Whether untrusted browser context is attached to this turn.
@@ -1106,6 +1127,9 @@ impl Turn {
             self.resume.as_deref(),
             self.model.as_deref(),
         );
+        if self.skip_usage_upload {
+            args.splice(1..1, ["-c".into(), "analytics.enabled=false".into()]);
+        }
         for server in &self.servers {
             let setting = format!("mcp_servers.{server}.enabled=false");
             args.splice(1..1, ["-c".into(), setting.into()]);

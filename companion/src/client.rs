@@ -46,7 +46,17 @@ pub async fn connect(root: &Path) -> io::Result<Stream> {
 pub async fn connect_with(root: &Path, startup: &Startup) -> io::Result<Stream> {
     startup::start_or_wait(
         startup,
-        || async { Stream::connect(socket_name(root)?).await },
+        || async {
+            let stream = Stream::connect(socket_name(root)?).await?;
+            // On Unix the socket is in a directory only this user can enter.
+            if cfg!(windows) && !crate::control::listening(root) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "what answered is not this user's Seatline",
+                ));
+            }
+            Ok(stream)
+        },
         || startup::claim(root),
         || startup::start_companion(root, startup),
         |child| startup::fate(root, child),

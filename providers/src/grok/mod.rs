@@ -13,6 +13,7 @@
 //! the prompt file) is removed after the child has exited.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -52,6 +53,9 @@ const STATUS_OUTPUT_BYTES: usize = 16 * 1024;
 const STATUS_PROBE: Duration = Duration::from_secs(10);
 const FINISH_GRACE: Duration = Duration::from_secs(5);
 const STALE_WORKSPACE_AFTER: Duration = Duration::from_secs(15 * 60);
+/// How often a live workspace says so: often enough that it is never close to
+/// [`STALE_WORKSPACE_AFTER`], and not at every poll.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(60);
 const LEGACY_STALE_WORKSPACE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub const CAPABILITIES: Capabilities = Capabilities {
@@ -600,7 +604,7 @@ impl Exchange for StatusCheck {
                     stderr,
                 } => {
                     if let Some(workspace) = workspace.as_ref() {
-                        let _ = workspace.touch();
+                        workspace.heartbeat.beat(Instant::now());
                     }
                     // A status-of-all request starts every probe up front and
                     // polls providers in sequence. If this probe already
@@ -688,29 +692,53 @@ impl Exchange for StatusCheck {
     }
 }
 
+/// A workspace's owner file ([`owner_file`]), refreshed while it is in use.
+struct Heartbeat {
+    file: PathBuf,
+    last: Cell<Instant>,
+}
+
+impl Heartbeat {
+    fn new(file: PathBuf) -> Self {
+        Self {
+            file,
+            last: Cell::new(Instant::now()),
+        }
+    }
+
+    /// Creates the file.
+    fn start(&self) -> io::Result<()> {
+        private_fs::write_private_file(&self.file, b"live")
+    }
+
+    /// Refreshes the file if it is due. `now` is the current time.
+    fn beat(&self, now: Instant) {
+        if now.saturating_duration_since(self.last.get()) >= HEARTBEAT_EVERY {
+            self.last.set(now);
+            let _ = fs::write(&self.file, b"live");
+        }
+    }
+}
+
 struct ProbeWorkspace {
     path: PathBuf,
     grok_home: PathBuf,
-    /// The name of the owner file ([`owner_file`]).
-    owner: String,
+    heartbeat: Heartbeat,
 }
 
 impl ProbeWorkspace {
     fn create(base: &Path, owner: &str) -> io::Result<Self> {
         let path = private_fs::unique_child(base, "status");
         private_fs::create_private_dir(&path)?;
-        private_fs::write_private_file(&path.join(owner), b"live")?;
+        let heartbeat = Heartbeat::new(path.join(owner));
+        heartbeat.start()?;
         let grok_home = path.join("grok-home");
         private_fs::create_private_dir(&grok_home)?;
         Ok(Self {
             path,
             grok_home,
-            owner: owner.to_owned(),
+            heartbeat,
         })
-    }
-
-    fn touch(&self) -> io::Result<()> {
-        fs::write(self.path.join(&self.owner), b"live")
     }
 
     fn path(&self) -> &Path {
@@ -733,8 +761,7 @@ struct TurnWorkspace {
     grok_home: PathBuf,
     prompt: PathBuf,
     agent: PathBuf,
-    /// The name of the owner file ([`owner_file`]).
-    owner: String,
+    heartbeat: Heartbeat,
 }
 
 impl TurnWorkspace {
@@ -747,7 +774,7 @@ impl TurnWorkspace {
             grok_home: path.join("grok-home"),
             prompt: path.join("prompt.txt"),
             agent: path.join("agent.md"),
-            owner: owner.to_owned(),
+            heartbeat: Heartbeat::new(path.join(owner)),
             path,
         };
         workspace.initialize(prompt, definition)?;
@@ -755,14 +782,10 @@ impl TurnWorkspace {
     }
 
     fn initialize(&self, prompt: &str, definition: &str) -> io::Result<()> {
-        private_fs::write_private_file(&self.path.join(&self.owner), b"live")?;
+        self.heartbeat.start()?;
         private_fs::create_private_dir(&self.grok_home)?;
         private_fs::write_private_file(&self.prompt, prompt.as_bytes())?;
         private_fs::write_private_file(&self.agent, definition.as_bytes())
-    }
-
-    fn touch(&self) -> io::Result<()> {
-        fs::write(self.path.join(&self.owner), b"live")
     }
 
     fn path(&self) -> &Path {
@@ -1020,7 +1043,7 @@ impl Exchange for Turn {
 
     fn next(&mut self, deadline: Instant) -> Option<Update> {
         if let Some(workspace) = self.workspace.as_ref() {
-            let _ = workspace.touch();
+            workspace.heartbeat.beat(Instant::now());
         }
         let busy_until = deadline.max(private_fs::after(BUSY_LIMIT));
         loop {
@@ -1132,13 +1155,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_waiting_turn_refreshes_its_owner_file_only_now_and_then() {
+        let file = std::env::temp_dir().join(format!("seatline-heartbeat-{}", std::process::id()));
+        let _ = fs::remove_file(&file);
+        let heartbeat = Heartbeat::new(file.clone());
+        heartbeat.start().unwrap();
+        fs::write(&file, b"untouched").unwrap();
+        let start = heartbeat.last.get();
+        for ms in [0, 5, 10, 59_999] {
+            heartbeat.beat(start + Duration::from_millis(ms));
+            assert_eq!(fs::read(&file).unwrap(), b"untouched", "{ms} ms");
+        }
+        heartbeat.beat(start + HEARTBEAT_EVERY);
+        assert_eq!(fs::read(&file).unwrap(), b"live");
+        // Far more often than another process takes the workspace for abandoned.
+        assert!(HEARTBEAT_EVERY * 10 <= STALE_WORKSPACE_AFTER);
+        fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
     fn headless_arguments_keep_prompt_text_out_of_argv() {
         let workspace = TurnWorkspace {
             path: PathBuf::from("/tmp/my-app-grok"),
             grok_home: PathBuf::from("/tmp/my-app-grok/grok-home"),
             prompt: PathBuf::from("/tmp/my-app-grok/prompt.txt"),
             agent: PathBuf::from("/tmp/my-app-grok/agent.md"),
-            owner: owner_file(&Namespace::fixed("my-app").unwrap()),
+            heartbeat: Heartbeat::new(PathBuf::new()),
         };
         let args = grok_args(&workspace, Some("grok-4.6"), Some(ReasoningEffort::High));
         let rendered: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
@@ -1211,7 +1253,7 @@ mod tests {
             grok_home: PathBuf::from("/tmp/my-app-grok/grok-home"),
             prompt: PathBuf::from("/tmp/my-app-grok/prompt.txt"),
             agent: PathBuf::from("/tmp/my-app-grok/agent.md"),
-            owner: owner_file(&Namespace::fixed("my-app").unwrap()),
+            heartbeat: Heartbeat::new(PathBuf::new()),
         };
         let args = grok_args(&workspace, None, None);
         let rendered: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();

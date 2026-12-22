@@ -128,7 +128,7 @@ impl Ready {
         let now = Instant::now();
         let max_age = freshness.max_age();
         if max_age == Duration::ZERO {
-            self.provider.invalidate_readiness();
+            self.provider.refresh_readiness();
         }
         if max_age != Duration::ZERO {
             let state = self.state.borrow();

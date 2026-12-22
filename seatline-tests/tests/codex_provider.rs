@@ -1566,3 +1566,20 @@ fn a_codex_without_a_delete_command_still_has_its_rollouts_removed() {
     (adapter.cleanup_sessions(&[thread]).work)().unwrap();
     assert!(!saved.exists());
 }
+
+#[test]
+fn codex_s_usage_upload_is_switched_off_only_when_asked() {
+    let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+    let setting = "-c analytics.enabled=false";
+    for (adapter, off) in [
+        (codex.adapter(), false),
+        (codex.adapter().without_usage_upload(false), false),
+        (codex.adapter().without_usage_upload(true), true),
+    ] {
+        for tools in [ToolPolicy::ProviderDefault, ToolPolicy::None] {
+            run_to_end(adapter.send(Turn { tools, ..ask("hi") }).as_mut());
+            let run = execs(&codex).pop().unwrap();
+            assert_eq!(run.contains(setting), off, "{run}");
+        }
+    }
+}

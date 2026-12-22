@@ -27,6 +27,13 @@ pub struct Timing {
     pub backoff_max: Duration,
     /// A connection that lasted this long resets the backoff.
     pub stable_after: Duration,
+    /// How long the relay must go on answering 401, 403 or 404 before the
+    /// pairing is taken to be gone. Those also come from a proxy in front of the
+    /// relay, or from a relay being replaced, and a stored pairing given up for
+    /// one has to be made again by hand.
+    pub refused_for: Duration,
+    /// How long to wait between attempts while the relay answers so.
+    pub refused_backoff: Duration,
 }
 
 impl Default for Timing {
@@ -38,6 +45,8 @@ impl Default for Timing {
             backoff_start: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
             stable_after: Duration::from_secs(30),
+            refused_for: Duration::ZERO,
+            refused_backoff: Duration::from_secs(60),
         }
     }
 }
@@ -46,6 +55,9 @@ impl Default for Timing {
 /// stops the helper.
 enum End {
     Retry(io::Error),
+    /// The relay refused the pairing in a way that may pass: final only once it
+    /// has gone on for [`Timing::refused_for`].
+    Refused(io::Error),
     Fatal(io::Error),
 }
 
@@ -220,6 +232,7 @@ pub async fn run_channel(
     timing: Timing,
 ) -> io::Result<()> {
     let mut delay = timing.backoff_start;
+    let mut refused_since = None;
     loop {
         let started = Instant::now();
         let end = match connection(root, app, token, endpoint, helper, key, timing).await {
@@ -228,7 +241,19 @@ pub async fn run_channel(
         };
         match end {
             End::Fatal(failure) => return Err(failure),
+            End::Refused(failure) => {
+                let since = *refused_since.get_or_insert(started);
+                if since.elapsed() >= timing.refused_for {
+                    return Err(failure);
+                }
+                eprintln!(
+                    "Seatline: {failure}; trying again in {:.1}s in case that passes",
+                    timing.refused_backoff.as_secs_f32()
+                );
+                tokio::time::sleep(timing.refused_backoff).await;
+            }
             End::Retry(failure) => {
+                refused_since = None;
                 if started.elapsed() >= timing.stable_after {
                     delay = timing.backoff_start;
                 }
@@ -278,9 +303,11 @@ fn release_broker(
 type RelaySocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// The longest message taken from the relay. The WebSocket library enforces it
-/// while it reads, so a relay cannot make the helper hold more than this.
-const MAX_RELAY_MESSAGE: usize = 768 * 1024;
+/// The longest message taken from the relay: the longest frame the broker takes,
+/// encrypted, in base64 and in its envelope, so that a request that would work
+/// for a local app works for a website. The WebSocket library enforces it while
+/// it reads, so a relay cannot make the helper hold more than this.
+const MAX_RELAY_MESSAGE: usize = (wire::MAX_FRAME + 16).div_ceil(3) * 4 + 256;
 
 /// The relay's own words, made safe to print: a terminal would act on control
 /// characters, and some of those can do more than spoil the line.
@@ -345,12 +372,13 @@ async fn connection(
             return Err(match *failure {
                 tungstenite::Error::Http(response) => {
                     let status = response.status();
-                    if matches!(status.as_u16(), 401 | 403 | 404 | 410) {
-                        End::fatal(format!(
-                            "relay refused this pairing (HTTP {status}); it has expired or is not valid, run `pair` again"
-                        ))
-                    } else {
-                        End::retry(format!("relay answered HTTP {status}"))
+                    let refusal = format!(
+                        "relay refused this pairing (HTTP {status}); it has expired or is not valid, pair or link again"
+                    );
+                    match status.as_u16() {
+                        410 => End::fatal(refusal),
+                        401 | 403 | 404 => End::Refused(error(&refusal)),
+                        _ => End::retry(format!("relay answered HTTP {status}")),
                     }
                 }
                 failure => End::Retry(io::Error::other(failure)),
@@ -401,7 +429,18 @@ async fn connection(
                 },
                 message = socket.next() => {
                     let Some(message) = message else { return Err(End::retry("relay disconnected")); };
-                    let message = message.map_err(io::Error::other)?;
+                    let message = match message {
+                        Err(tungstenite::Error::Capacity(_)) => {
+                            // Say so to the other side, which would otherwise see only a lost connection.
+                            let close = tungstenite::protocol::CloseFrame {
+                                code: tungstenite::protocol::frame::coding::CloseCode::Size,
+                                reason: "message too large".into(),
+                            };
+                            let _ = send_within(&mut socket, Message::Close(Some(close)), Duration::from_secs(2)).await;
+                            return Err(End::retry("a message from the website was too large"));
+                        }
+                        message => message.map_err(io::Error::other)?,
+                    };
                     last_seen = Instant::now();
                     let text = match message {
                         Message::Text(text) => text,
@@ -576,6 +615,8 @@ mod tests {
             backoff_start: Duration::from_millis(50),
             backoff_max: Duration::from_millis(400),
             stable_after: Duration::from_secs(30),
+            refused_for: Duration::from_millis(400),
+            refused_backoff: Duration::from_millis(60),
         }
     }
 
@@ -698,6 +739,72 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("expired"));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A relay that answers `refusals` connections with 404 and then works.
+    async fn refusing_relay(refusals: usize) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}/channels/x/helper", listener.local_addr().unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if counter.fetch_add(1, Ordering::SeqCst) < refusals {
+                    let mut buffer = [0; 2048];
+                    let _ = stream.read(&mut buffer).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                        .await;
+                    continue;
+                }
+                tokio::spawn(async move {
+                    if let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await {
+                        ready(&mut socket).await;
+                        while let Some(Ok(message)) = socket.next().await {
+                            if message.is_text() {
+                                let pong = json!({"type":"pong"}).to_string();
+                                let _ = socket.send(Message::Text(pong.into())).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (endpoint, attempts)
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_refuses_a_pairing_for_a_moment_does_not_end_it() {
+        let (root, token) = app_root();
+        let (endpoint, attempts) = refusing_relay(2).await;
+        assert!(
+            run(&root, &token, &endpoint, Duration::from_millis(1200))
+                .await
+                .is_none(),
+            "the pairing was given up"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // One that goes on refusing does end it.
+        let (endpoint, attempts) = refusing_relay(usize::MAX).await;
+        let result = run(&root, &token, &endpoint, Duration::from_secs(5))
+            .await
+            .expect("the helper must stop in the end");
+        assert!(result.unwrap_err().to_string().contains("404"));
+        assert!(attempts.load(Ordering::SeqCst) >= 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_longest_frame_the_broker_takes_fits_in_a_message_from_the_relay() {
+        let epoch = secure::Epoch {
+            helper: secure::fresh_nonce().unwrap(),
+            browser: secure::fresh_nonce().unwrap(),
+        };
+        let longest = Value::String("x".repeat(wire::MAX_FRAME - 2));
+        let sealed = secure::seal_frame(&key(), "browser", &epoch, 1 << 53, &longest);
+        let sealed = sealed.or_else(|_| secure::seal_frame(&key(), "browser", &epoch, 1, &longest));
+        assert!(sealed.unwrap().to_string().len() <= MAX_RELAY_MESSAGE);
     }
 
     #[tokio::test]

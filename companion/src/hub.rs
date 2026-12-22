@@ -1225,7 +1225,10 @@ impl Hub {
                 None => Layout::new(namespace),
             };
             let provider: Box<dyn Provider> = match request.provider.as_str() {
-                "codex" => Box::new(codex::Codex::installed(&layout)),
+                "codex" => Box::new(
+                    codex::Codex::installed(&layout)
+                        .without_usage_upload(self.policy.codex_skip_usage_upload),
+                ),
                 "claude" => Box::new(
                     claude::Claude::installed(&layout)
                         .with_isolated_launch(self.policy.claude_isolation),

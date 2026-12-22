@@ -112,6 +112,10 @@ Raising them is not free, which is why it is the owner's to do and not an applic
 
 Tests: the validation (the defaults, each value up to 8 accepted, 0 and 9 refused, the readiness and cleanup limits unchanged), the hub with one application at the defaults and at raised limits (including a limit above what the global ones give), three applications contending for one provider at limits of 3 and 4 (the ceilings hold at every step, every application gets a place, all twelve requests are served), and the real broker with the fake Codex: two providers run together with no file, four with the raised one, which the broker reports.
 
+## Codex's usage upload
+
+`"codex_skip_usage_upload": true` starts Codex with its own usage analytics off, so that a turn does not wait for their upload. Off by default and read at startup; the telemetry record reports it as `limits.codex_skip_usage_upload`. See the [companion's README](../companion/README.md#codexs-usage-upload). The same switch for Claude (I-11) has not been taken up.
+
 ## Claude launch isolation (I-06)
 
 `"claude_isolation": true` in `scheduling.json` starts the turns that give Claude no tools (`tools: none`, and native search) with `claude --safe-mode`. It is **off by default** and is read at startup like the rest of the file, so a running broker has to be stopped (`seatline-companion stop`) for a change to apply; the next use starts a new one. The broker's telemetry record reports it as `limits.claude_isolation` (0 or 1).

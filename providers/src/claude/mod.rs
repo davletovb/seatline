@@ -159,6 +159,13 @@ const PROCESS_EXITED: ErrorBody = ErrorBody {
     retryable: true,
 };
 
+/// An administrator's tool servers can't be kept out of a turn, so none runs.
+const TOOL_ISOLATION_UNAVAILABLE: ErrorBody = ErrorBody {
+    code: ErrorCode::InvalidRequest,
+    reason: "TOOL_ISOLATION_UNAVAILABLE",
+    retryable: false,
+};
+
 const MALFORMED_OUTPUT: ErrorBody = ErrorBody {
     code: ErrorCode::ProviderFailed,
     reason: "MALFORMED_PROVIDER_OUTPUT",
@@ -392,6 +399,21 @@ pub struct Claude {
     /// Waits for the processes of finished turns that keep no session: the
     /// process-wide one, unless a test asks for its own.
     reaper: Reaper,
+    /// An administrator's file of tool servers ([`managed_tool_servers`]).
+    managed_tool_servers: PathBuf,
+}
+
+/// Where an administrator puts the tool servers every Claude on this computer
+/// must use. With this file there, Claude refuses `--strict-mcp-config`, which
+/// is what keeps tool servers out of Seatline's turns, so none can run.
+fn managed_tool_servers() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        "/Library/Application Support/ClaudeCode/managed-mcp.json".into()
+    } else if cfg!(windows) {
+        r"C:\Program Files\ClaudeCode\managed-mcp.json".into()
+    } else {
+        "/etc/claude-code/managed-mcp.json".into()
+    }
 }
 
 impl Claude {
@@ -412,7 +434,16 @@ impl Claude {
             isolation: Rc::new(Isolation::new(false)),
             hardening: Rc::new(HardeningFlags::new()),
             reaper: Reaper::shared(),
+            managed_tool_servers: managed_tool_servers(),
         }
+    }
+
+    /// Looks for the administrator's tool servers in `file` instead of where
+    /// Claude does.
+    #[must_use]
+    pub fn with_managed_tool_servers(mut self, file: PathBuf) -> Self {
+        self.managed_tool_servers = file;
+        self
     }
 
     #[must_use]
@@ -512,13 +543,23 @@ impl Provider for Claude {
     }
 
     fn capabilities(&self) -> Capabilities {
-        CAPABILITIES
+        let mut capabilities = CAPABILITIES;
+        if self.managed_tool_servers.exists() {
+            capabilities.tool_isolation = Capability::Unsupported;
+            capabilities.web_search = Capability::Unsupported;
+        }
+        capabilities
     }
 
     fn status(&self) -> Box<dyn Exchange> {
+        let capabilities = self.capabilities();
         let Some(executable) = self.executable() else {
             return Box::new(Scripted::new([
-                status_update(Availability::NotFound, Authentication::Unknown),
+                status_update(
+                    Availability::NotFound,
+                    Authentication::Unknown,
+                    capabilities,
+                ),
                 Update::Completed,
             ]));
         };
@@ -526,10 +567,15 @@ impl Provider for Claude {
             Ok(process) => StatusCheck::Probing {
                 process,
                 give_up: after(self.limits.probe),
+                capabilities,
                 output: Vec::new(),
             },
             Err(_) => StatusCheck::Done(VecDeque::from([
-                status_update(Availability::Unavailable, Authentication::Unknown),
+                status_update(
+                    Availability::Unavailable,
+                    Authentication::Unknown,
+                    capabilities,
+                ),
                 Update::Completed,
             ])),
         })
@@ -646,13 +692,17 @@ fn effort_level(effort: ReasoningEffort) -> Option<&'static str> {
     }
 }
 
-fn status_update(availability: Availability, authentication: Authentication) -> Update {
+fn status_update(
+    availability: Availability,
+    authentication: Authentication,
+    capabilities: Capabilities,
+) -> Update {
     Update::Status {
         provider_id: ID.to_owned(),
         status: ProviderState {
             availability,
             authentication,
-            capabilities: CAPABILITIES,
+            capabilities,
             models: Cow::Borrowed(MODELS),
             sign_in: (authentication == Authentication::Authenticated)
                 .then_some(seatline_core::turn::SignInClassification::Unknown),
@@ -748,6 +798,7 @@ enum StatusCheck {
     Probing {
         process: Process,
         give_up: Instant,
+        capabilities: Capabilities,
         output: Vec<u8>,
     },
     Done(VecDeque<Update>),
@@ -763,6 +814,7 @@ impl Exchange for StatusCheck {
                     process,
                     give_up,
                     output,
+                    ..
                 } if Instant::now() >= *give_up => {
                     process.kill();
                     // Claude prints its answer before it leaves, and can be slow to
@@ -773,6 +825,7 @@ impl Exchange for StatusCheck {
                     process,
                     give_up,
                     output,
+                    ..
                 } => match process.next_event(deadline.min(*give_up)) {
                     Some(Event::Exited(exit)) => match signed_in(&exit) {
                         Authentication::Unknown => {
@@ -797,10 +850,16 @@ impl Exchange for StatusCheck {
                     None => return None,
                 },
             };
-            let mut update = status_update(Availability::Available, authentication);
-            if let (Self::Probing { output, .. }, Update::Status { status, .. }) =
-                (&self, &mut update)
-            {
+            let Self::Probing {
+                capabilities,
+                output,
+                ..
+            } = self
+            else {
+                unreachable!("handled above");
+            };
+            let mut update = status_update(Availability::Available, authentication, *capabilities);
+            if let Update::Status { status, .. } = &mut update {
                 if authentication == Authentication::Authenticated {
                     status.sign_in = Some(classify_sign_in(output));
                 }
@@ -1269,13 +1328,23 @@ impl Turn {
     /// Claude exited. `session_gone` says it reported, on stderr before `init`,
     /// that the session it was asked to resume doesn't exist; `effort_unknown`
     /// that it does not know `--effort`, which a Claude from before the option
-    /// reports instead of starting. Nothing ran in either case.
-    fn ended(&mut self, exit: &Exit, session_gone: bool, effort_unknown: bool) {
+    /// reports instead of starting; `managed_servers` that it refuses to leave
+    /// out an administrator's tool servers. Nothing ran in any of these cases.
+    fn ended(
+        &mut self,
+        exit: &Exit,
+        session_gone: bool,
+        effort_unknown: bool,
+        managed_servers: bool,
+    ) {
         if self.cancelled {
             return self.end(Update::Stopped);
         }
         if effort_unknown {
             return self.end(Update::Failed(crate::REASONING_EFFORT_UNSUPPORTED));
+        }
+        if managed_servers {
+            return self.end(Update::Failed(TOOL_ISOLATION_UNAVAILABLE));
         }
         let lost = self.resume.is_some()
             && !self.saw_delta
@@ -1425,7 +1494,9 @@ impl Exchange for Turn {
                                 self.start(true);
                                 continue;
                             }
-                            self.ended(&exit, session_gone, effort_unknown);
+                            let managed_servers =
+                                !self.started && output::names_managed_tool_servers(&stderr);
+                            self.ended(&exit, session_gone, effort_unknown, managed_servers);
                         }
                         Some(Output::Error(_)) => {
                             let update = if self.cancelled {

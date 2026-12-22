@@ -167,6 +167,7 @@ fn run() -> io::Result<()> {
             let _lock = config::lock(&root, "registry.lock")?;
             // Explicit local authorization rotates credentials, cancelling old connections.
             let grant = config::grant_from_args(&args[1], &args[2], &args[3..])?;
+            let replaced = config::load_grant(&root, &grant.app).ok();
             config::write_private(
                 &config::app_path(&root, &grant.app)?,
                 &serde_json::to_vec_pretty(&grant)?,
@@ -187,6 +188,24 @@ fn run() -> io::Result<()> {
                     "denied"
                 },
             );
+            if let Some(replaced) = replaced {
+                let dropped = config::dropped(&replaced, &grant);
+                if !dropped.is_empty() {
+                    println!(
+                        "This replaced what {} was allowed before. No longer allowed: {}. To keep them, authorize again and name everything.",
+                        grant.app,
+                        dropped.join(", ")
+                    );
+                }
+                // Links made under the old grant no longer work.
+                if !seatline_companion::links::linked(&root, &replaced)
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    println!("Its linked browsers must be linked again.");
+                }
+            }
+            seatline_companion::links::forget(&root, &grant.app)?;
             report_autostart(seatline_companion::autostart::sync(&root, false));
             Ok(())
         }
@@ -212,7 +231,10 @@ fn run() -> io::Result<()> {
         }
         Some("revoke") if args.len() == 2 => {
             let _lock = config::lock(&root, "registry.lock")?;
-            std::fs::remove_file(config::app_path(&root, &args[1])?)?;
+            let removed = std::fs::remove_file(config::app_path(&root, &args[1])?);
+            // The browsers' credentials and keys, even if an earlier revoke left them.
+            seatline_companion::links::forget(&root, &args[1])?;
+            removed?;
             if seatline_companion::install::executable(&root)?.is_some() {
                 seatline_companion::install::register(&root)?;
             }
@@ -311,10 +333,91 @@ fn run() -> io::Result<()> {
                 Err(io::Error::other("native adapter failed"))
             }
         }
-        _ => Err(io::Error::other(
-            "usage: seatline-companion install | stop | serve | web | link APP [SITE_ORIGIN] [--relay=RELAY_ORIGIN] [--open] | unlink APP | autostart on|off | connect APP | pair APP RELAY SITE [--open] | authorize APP PROVIDERS [EXTENSION_ORIGIN...] [SITE_ORIGIN...] [--relay=RELAY_ORIGIN] [--cache-title=TITLE] [--allow-provider-default] | register-native APP EXECUTABLE [ARGS...] | revoke APP | manifest",
-        )),
+        Some("list") if args.len() == 1 => list(&root),
+        Some("help" | "--help" | "-h") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        _ => Err(io::Error::other(USAGE)),
     }
+}
+
+const USAGE: &str = "usage: seatline-companion COMMAND
+
+  install                         install this copy and stop an older one
+  authorize APP PROVIDERS [EXTENSION_ORIGIN...] [SITE_ORIGIN...] [--relay=RELAY_ORIGIN]
+            [--cache-title=TITLE] [--allow-provider-default]
+                                  let an app use providers (codex,claude,gemini,grok);
+                                  replaces what the app was allowed before
+  revoke APP                      withdraw that, and end the app's linked browsers
+  list                            show authorized apps and linked browsers
+  link APP [SITE_ORIGIN] [--relay=RELAY_ORIGIN] [--open]
+                                  link a browser to an app's website
+  unlink APP                      end every link of an app
+  pair APP RELAY SITE [--open]    connect one browser for as long as this runs
+  web                             keep linked browsers connected
+  autostart on|off                start `web` at login
+  stop                            stop the running broker
+
+For applications: serve | connect APP | register-native APP EXECUTABLE [ARGS...] | manifest";
+
+/// Shows every app's grant and linked browsers. Never a token, credential or key.
+fn list(root: &std::path::Path) -> io::Result<()> {
+    let mut apps: Vec<String> = match std::fs::read_dir(root.join("apps")) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                Some(name.strip_suffix(".json")?.to_owned())
+            })
+            .collect(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    apps.sort();
+    if apps.is_empty() {
+        println!("No app is authorized.");
+    }
+    for app in &apps {
+        println!("{app}");
+        let grant = match config::load_grant(root, app) {
+            Ok(grant) => grant,
+            Err(error) => {
+                println!("  cannot be read: {error}");
+                continue;
+            }
+        };
+        println!("  providers: {}", grant.providers.join(", "));
+        for (what, entries) in [
+            ("extensions", &grant.extension_origins),
+            ("websites", &grant.web_origins),
+            ("relays", &grant.web_relays),
+        ] {
+            if !entries.is_empty() {
+                println!("  {what}: {}", entries.join(", "));
+            }
+        }
+        if grant.allow_provider_default {
+            println!("  may use the provider's own tools");
+        }
+        match seatline_companion::links::linked(root, &grant) {
+            Ok(links) => {
+                for link in links {
+                    println!("  linked browser: {} through {}", link.origin, link.relay);
+                }
+            }
+            Err(error) => println!("  linked browsers cannot be read: {error}"),
+        }
+    }
+    println!(
+        "Broker: {}.",
+        if control::running(root)? {
+            "running"
+        } else {
+            "not running (it starts when an app needs it)"
+        }
+    );
+    Ok(())
 }
 
 /// Says what changed about starting the web service at login. It never fails
@@ -330,6 +433,50 @@ fn report_autostart(result: io::Result<Option<String>>) {
 }
 
 const MAX_CONNECTIONS: usize = 32;
+/// Connections one app may hold, so that no app can take the places of all.
+const MAX_APP_CONNECTIONS: usize = 24;
+/// Connections beyond the limit that are told so at once; any more are closed
+/// without a word, since each answer holds a file open while it waits.
+const MAX_REFUSALS: usize = 32;
+/// How long the broker goes on when it cannot take connections, such as while
+/// the system has no file descriptors left for it.
+const ACCEPT_PATIENCE: Duration = Duration::from_secs(30);
+
+/// How many connections each app holds.
+type PerApp = Arc<std::sync::Mutex<std::collections::BTreeMap<String, usize>>>;
+
+/// One app's place among its own connections, given back when dropped.
+struct AppPlace(PerApp, String);
+
+impl AppPlace {
+    fn take(apps: &PerApp, app: &str) -> Option<Self> {
+        let mut held = apps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = held.entry(app.to_owned()).or_default();
+        if *count >= MAX_APP_CONNECTIONS {
+            return None;
+        }
+        *count += 1;
+        Some(Self(apps.clone(), app.to_owned()))
+    }
+}
+
+impl Drop for AppPlace {
+    fn drop(&mut self) {
+        let mut held = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = held.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.1);
+            }
+        }
+    }
+}
+
 /// How long the broker stays up with no connections at all. Exiting when idle
 /// means the next start runs the installed binary, but a broker that apps keep
 /// connected never gets there: `install` and `stop` end it (see `control`).
@@ -352,12 +499,16 @@ async fn serve(
     if let Some(sink) = &telemetry {
         let mut limits = hub::limits_for(&root)?;
         limits.insert("listener_max_connections", MAX_CONNECTIONS as u64);
+        limits.insert("listener_max_app_connections", MAX_APP_CONNECTIONS as u64);
         limits.insert(
             "idle_exit_ms",
             idle_limit().map_or(0, |idle| idle.as_millis() as u64),
         );
         sink.record(telemetry::broker_record(limits));
     }
+    // One left by a broker that was killed must not vouch for this one before it
+    // listens (`control::listening`).
+    control::withdraw(&root);
     let listener = ListenerOptions::new()
         .name(client::socket_name(&root)?)
         .create_tokio()?;
@@ -376,6 +527,9 @@ async fn serve(
     });
     let _published = Published(root.clone());
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let refusals = Arc::new(tokio::sync::Semaphore::new(MAX_REFUSALS));
+    let apps = PerApp::default();
+    let mut failing_since: Option<Instant> = None;
     let ids = AtomicU64::new(1);
     // Milliseconds since `started` at which a connection last opened or closed.
     let started = Instant::now();
@@ -386,7 +540,21 @@ async fn serve(
         .unwrap_or(Duration::from_secs(3600));
     loop {
         let stream = tokio::select! {
-            accepted = listener.accept() => accepted?,
+            accepted = listener.accept() => match accepted {
+                Ok(stream) => {
+                    failing_since = None;
+                    stream
+                }
+                // Too many open files, or a client that left at once: not a
+                // reason to end what every app has running.
+                Err(error) => {
+                    if failing_since.get_or_insert_with(Instant::now).elapsed() >= ACCEPT_PATIENCE {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
             () = stopper.requested.notified() => break,
             () = tokio::time::sleep(check_every) => {
                 let quiet = (started.elapsed().as_millis() as u64)
@@ -407,8 +575,12 @@ async fn serve(
             // the broker is the one thing that must still get through: a broker whose slots are all taken
             // is as much in need of stopping as any other. It sends its frame at once, so wait only
             // briefly for one before saying busy.
+            let Ok(refusal) = refusals.clone().try_acquire_owned() else {
+                continue;
+            };
             let stopper = stopper.clone();
             tokio::spawn(async move {
+                let _refusal = refusal;
                 let mut stream = stream;
                 let first =
                     tokio::time::timeout(Duration::from_millis(250), wire::read_frame(&mut stream))
@@ -434,6 +606,7 @@ async fn serve(
             });
             continue;
         };
+        let apps = apps.clone();
         let (root, hub, connection, last_activity, telemetry, stopper) = (
             root.clone(),
             hub.clone(),
@@ -444,8 +617,16 @@ async fn serve(
         );
         tokio::spawn(async move {
             let _permit = permit;
-            let _ =
-                connection_loop(stream, root, hub.clone(), connection, telemetry, stopper).await;
+            let _ = connection_loop(
+                stream,
+                root,
+                hub.clone(),
+                connection,
+                telemetry,
+                stopper,
+                &apps,
+            )
+            .await;
             // Close must eventually be delivered even when the bounded inbox is full.
             while let Err(std::sync::mpsc::TrySendError::Full(_)) =
                 hub.try_send(hub::Command::Close(connection))
@@ -480,11 +661,10 @@ async fn retire(
     root: &std::path::Path,
     hub: &std::sync::mpsc::SyncSender<hub::Command>,
 ) {
+    control::leaving(root);
     drop(listener);
     #[cfg(unix)]
     let _ = std::fs::remove_file(root.join("broker.sock"));
-    #[cfg(not(unix))]
-    let _ = root;
     let until = tokio::time::Instant::now() + control::grace();
     while !quiet(hub).await && tokio::time::Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -519,6 +699,7 @@ async fn connection_loop(
     connection: u64,
     telemetry: Option<Arc<dyn Sink>>,
     stopper: Arc<Stopper>,
+    apps: &PerApp,
 ) -> io::Result<()> {
     let auth =
         tokio::time::timeout(Duration::from_secs(5), wire::read_frame(&mut stream)).await??;
@@ -545,6 +726,9 @@ async fn connection_loop(
     if !config::same_token(&grant.token, auth["token"].as_str().unwrap_or("")) {
         return Err(io::Error::other("authorization refused"));
     }
+    let Some(_place) = AppPlace::take(apps, &grant.app) else {
+        return wire::write_frame(&mut stream, &json!({"type":"busy"})).await;
+    };
     let handshake_app = handshake_began.map(|_| grant.app.clone());
     let (output, mut events) = tokio::sync::mpsc::channel(64);
     hub.try_send(hub::Command::Open {

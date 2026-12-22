@@ -246,6 +246,15 @@ pub fn names_unknown_option(message: &str, option: &str) -> bool {
     })
 }
 
+/// Whether Claude refused to start because an administrator set its tool
+/// servers: `You cannot use --strict-mcp-config when an enterprise MCP config is
+/// present`.
+pub fn names_managed_tool_servers(message: &str) -> bool {
+    message
+        .lines()
+        .any(|line| line.contains("--strict-mcp-config") && line.contains("enterprise MCP config"))
+}
+
 /// Whether `text` has `option` in it and not just as the start of a longer name.
 fn names_whole_option(text: &str, option: &str) -> bool {
     text.match_indices(option).any(|(at, _)| {

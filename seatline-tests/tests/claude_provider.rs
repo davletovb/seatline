@@ -1264,3 +1264,41 @@ fn a_failed_removal_keeps_the_proof_it_was_the_runtimes_so_it_can_be_retried() {
     (retry.work)().expect("the retry finishes the job");
     assert!(!saved.exists());
 }
+
+#[test]
+fn an_administrator_s_tool_servers_are_reported_before_and_when_a_turn_is_sent() {
+    let claude = FakeClaude::install(FIXTURES, "managed-tool-servers", "signed-in");
+    let file = claude.dir.join("managed-mcp.json");
+    let adapter = claude.adapter().with_managed_tool_servers(file.clone());
+    let isolation = |adapter: &Claude| {
+        let capabilities = adapter.capabilities();
+        (capabilities.tool_isolation, capabilities.web_search)
+    };
+    assert_eq!(
+        isolation(&adapter),
+        (Capability::Supported, Capability::Supported)
+    );
+    std::fs::write(&file, r#"{"mcpServers":{}}"#).unwrap();
+    assert_eq!(
+        isolation(&adapter),
+        (Capability::Unsupported, Capability::Unsupported)
+    );
+    // Its status says so too, and a turn fails for the reason, for good.
+    let updates = run_to_end(adapter.status().as_mut());
+    assert!(
+        updates
+            .iter()
+            .any(|update| matches!(update, Update::Status { status, .. }
+            if status.capabilities.tool_isolation == Capability::Unsupported)),
+        "{updates:?}"
+    );
+    let updates = run_to_end(adapter.send(ask("hi")).as_mut());
+    assert_eq!(
+        failure(&updates),
+        (ErrorCode::InvalidRequest, "TOOL_ISOLATION_UNAVAILABLE")
+    );
+    assert!(
+        matches!(updates.last(), Some(Update::Failed(failure)) if !failure.retryable),
+        "{updates:?}"
+    );
+}

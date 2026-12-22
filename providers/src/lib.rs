@@ -214,6 +214,13 @@ pub trait Provider {
     /// Drop cached evidence after account/config changes or revocation.
     fn invalidate_readiness(&self) {}
 
+    /// Called before a check that must be fresh. Like
+    /// [`Provider::invalidate_readiness`], except that an adapter may keep what
+    /// is a fact about the installed program rather than about the account.
+    fn refresh_readiness(&self) {
+        self.invalidate_readiness();
+    }
+
     /// Starts serving `turn`. A persistent turn reports the native session it
     /// runs in, before `Started`, as an opaque handle.
     fn send(&self, turn: Turn) -> Box<dyn Exchange>;

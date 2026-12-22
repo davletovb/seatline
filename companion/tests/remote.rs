@@ -202,6 +202,9 @@ async fn serve(
         .name(client::socket_name(&shared.0).unwrap())
         .create_tokio()
         .unwrap();
+    // What shows a client on Windows that it reached this user's broker.
+    let _lock = config::lock(&shared.0, "broker.lock").unwrap();
+    seatline_companion::control::publish(&shared.0).unwrap();
     let _ = listening.send(());
     loop {
         tokio::select! {

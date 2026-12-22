@@ -139,6 +139,10 @@ pub fn claude_tool_result_sources(content: &str) -> Vec<SearchResult> {
         .collect()
 }
 
+/// How many Markdown links of one message are looked at. Reading one can take a
+/// few thousand steps, so a message made of nothing else must not go on for ever.
+const MAX_LINKS_READ: usize = 2048;
+
 /// Codex exec currently reports only the search query in its `web_search`
 /// item. Grounding URLs live in the answer text, so search turns normalize
 /// Markdown links and bare HTTP(S) URLs from completed agent messages.
@@ -146,33 +150,31 @@ pub fn codex_message_sources(text: &str) -> Vec<SearchResult> {
     let mut results = Vec::new();
     let mut seen = HashSet::new();
 
-    let bytes = text.as_bytes();
     let mut offset = 0;
-    while offset < bytes.len() && results.len() < MAX_SOURCES_PER_TURN {
-        let Some(open_rel) = text[offset..].find('[') else {
+    for _ in 0..MAX_LINKS_READ {
+        if results.len() >= MAX_SOURCES_PER_TURN {
             break;
-        };
-        let open = offset + open_rel;
-        let Some(close_rel) = text[open + 1..].find(']') else {
-            break;
-        };
-        let close = open + 1 + close_rel;
-        if text.as_bytes().get(close + 1) != Some(&b'(') {
-            offset = close + 1;
-            continue;
         }
-        let Some(end_rel) = text[close + 2..].find(')') else {
+        let Some(found) = text[offset..].find("](") else {
             break;
         };
-        let end = close + 2 + end_rel;
-        let title = &text[open + 1..close];
-        let url = text[close + 2..end].trim().trim_matches(['<', '>']);
+        let close = offset + found;
+        offset = close + 2;
+        let Some((url, tooltip)) = link_target(&text[offset..]) else {
+            continue;
+        };
+        // `[[1]](url)` cites by number, which names nothing.
+        let label = link_label(&text[..close]).trim();
+        let numbered = !label.is_empty()
+            && label
+                .chars()
+                .all(|character| character.is_ascii_digit() || "[]^ ".contains(character));
+        let title = if numbered { tooltip } else { label };
         if seen.insert(url.to_owned()) {
             if let Some(result) = SearchResult::new(title, url, "", None, None) {
                 results.push(result);
             }
         }
-        offset = end + 1;
     }
 
     // Some Codex answers cite a URL without Markdown. Keep those too.
@@ -196,6 +198,57 @@ pub fn codex_message_sources(text: &str) -> Vec<SearchResult> {
         }
     }
     results
+}
+
+/// The URL and the optional title of what follows `](` in a Markdown link:
+/// `url)`, `<url>)`, `url "title")`. The URL may hold balanced parentheses, as
+/// Wikipedia's do. `None` when the link isn't closed.
+fn link_target(rest: &str) -> Option<(&str, &str)> {
+    // A link longer than this holds no URL that is accepted.
+    let rest = rest[..floor_boundary(rest, MAX_URL_BYTES + MAX_TITLE_BYTES + 16)].trim_start();
+    let (url, after) = if let Some(inner) = rest.strip_prefix('<') {
+        inner.split_once('>')?
+    } else {
+        let mut depth = 0_usize;
+        let end = rest.find(|character: char| match character {
+            '(' => {
+                depth += 1;
+                false
+            }
+            ')' if depth == 0 => true,
+            ')' => {
+                depth -= 1;
+                false
+            }
+            _ => character.is_whitespace(),
+        })?;
+        rest.split_at(end)
+    };
+    let after = after.trim_start();
+    if after.starts_with(')') {
+        return Some((url, ""));
+    }
+    let quote = after
+        .chars()
+        .next()
+        .filter(|quote| matches!(quote, '"' | '\''))?;
+    let (title, end) = after[1..].split_once(quote)?;
+    end.trim_start().starts_with(')').then_some((url, title))
+}
+
+/// The text of the link whose `]` follows `before`: back to the `[` that opens
+/// it, which nested brackets don't.
+fn link_label(before: &str) -> &str {
+    let mut depth = 0_usize;
+    for (index, character) in before.char_indices().rev().take(4 * MAX_TITLE_BYTES) {
+        match character {
+            ']' => depth += 1,
+            '[' if depth == 0 => return &before[index + 1..],
+            '[' => depth -= 1,
+            _ => {}
+        }
+    }
+    ""
 }
 
 /// Whether `url` is a source link every browser surface accepts (SEC-05).
@@ -490,6 +543,77 @@ mod tests {
         );
         assert_eq!(display_text("<br><br>", 64), "");
         assert_eq!(display_text("unterminated <tag", 64), "unterminated <tag");
+    }
+
+    #[test]
+    fn every_way_an_answer_writes_a_markdown_link_is_a_source() {
+        let cited = |text: &str| -> Vec<(String, String)> {
+            codex_message_sources(text)
+                .into_iter()
+                .map(|source| (source.title, source.url))
+                .collect()
+        };
+        for (text, title, url) in [
+            ("[Docs](https://a.example/x)", "Docs", "https://a.example/x"),
+            // Cited by number, alone or in brackets: named after the site.
+            (
+                "It is.[[1]](https://a.example/x)",
+                "a.example",
+                "https://a.example/x",
+            ),
+            (
+                "It is [1](https://a.example/x).",
+                "a.example",
+                "https://a.example/x",
+            ),
+            (
+                "[[1]](https://a.example/x \"Docs\")",
+                "Docs",
+                "https://a.example/x",
+            ),
+            (
+                "[Docs](https://a.example/x \"The (long) title\")",
+                "Docs",
+                "https://a.example/x",
+            ),
+            (
+                "[Docs](https://a.example/x 'title')",
+                "Docs",
+                "https://a.example/x",
+            ),
+            (
+                "[Docs](<https://a.example/x>)",
+                "Docs",
+                "https://a.example/x",
+            ),
+            (
+                "[Rust [2024]](https://a.example/Rust_(language))",
+                "Rust [2024]",
+                "https://a.example/Rust_(language)",
+            ),
+            (
+                "] and ](no [Docs](https://a.example/x)",
+                "Docs",
+                "https://a.example/x",
+            ),
+        ] {
+            assert_eq!(cited(text), [(title.to_owned(), url.to_owned())], "{text}");
+        }
+        // The same page twice is one source.
+        assert_eq!(
+            cited(
+                "[[1]](https://a.example/x) [[2]](https://b.example/y) [[1]](https://a.example/x)"
+            )
+            .len(),
+            2
+        );
+        for none in ["", "[", "](", "[a](", "[a](javascript:alert(1))", "[a](/x)"] {
+            assert!(cited(none).is_empty(), "{none}");
+        }
+        // Text built to be slow to read isn't.
+        let began = std::time::Instant::now();
+        assert!(cited(&"[](".repeat(300_000)).is_empty());
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
