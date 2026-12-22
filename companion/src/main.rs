@@ -635,7 +635,10 @@ async fn serve(
             last_activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
         });
     }
-    retire(listener, &root, &hub).await;
+    drop(listener);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(root.join("broker.sock"));
+    retire(&hub).await;
     Ok(())
 }
 
@@ -656,16 +659,9 @@ impl Drop for Published {
     }
 }
 
-/// Leaves on request: stops taking connections, then waits until the hub has nothing queued or running,
-/// or the grace period is over. What is still running then is ended when the broker exits.
-async fn retire(
-    listener: interprocess::local_socket::tokio::Listener,
-    root: &std::path::Path,
-    hub: &std::sync::mpsc::SyncSender<hub::Command>,
-) {
-    drop(listener);
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(root.join("broker.sock"));
+/// Leaves on request, once no more connections are taken: waits until the hub has nothing queued or
+/// running, or the grace period is over. What is still running then is ended when the broker exits.
+async fn retire(hub: &std::sync::mpsc::SyncSender<hub::Command>) {
     let until = tokio::time::Instant::now() + control::grace();
     while !quiet(hub).await && tokio::time::Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(25)).await;
