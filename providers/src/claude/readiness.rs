@@ -62,7 +62,7 @@ impl AccountFile {
             if file.metadata().ok()?.len() > STATE_BYTES {
                 return None;
             }
-            // Read whole: parsing from memory is several times faster than from
+            // Read whole: parsing from memory takes less than half as long as from
             // a reader, and every application waits while the hub does this.
             let mut state = Vec::new();
             file.take(STATE_BYTES + 1).read_to_end(&mut state).ok()?;
