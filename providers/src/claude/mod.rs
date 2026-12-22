@@ -599,7 +599,25 @@ impl Provider for Claude {
         )
     }
 
+    fn send_approved(
+        &self,
+        request: TurnRequest,
+        evidence: crate::readiness::Evidence,
+    ) -> Box<dyn Exchange> {
+        self.send_checked(request, Some(evidence))
+    }
+
     fn send(&self, request: TurnRequest) -> Box<dyn Exchange> {
+        self.send_checked(request, None)
+    }
+}
+
+impl Claude {
+    fn send_checked(
+        &self,
+        request: TurnRequest,
+        evidence: Option<crate::readiness::Evidence>,
+    ) -> Box<dyn Exchange> {
         if request
             .reasoning_effort
             .is_some_and(|effort| self.refuses_reasoning_effort(effort))
@@ -640,6 +658,7 @@ impl Provider for Claude {
             no_chrome,
             launch_stamp: None,
             upgrade_retried: false,
+            evidence,
             disable_ultrathink: restrict_tools,
             native_search: request.tools == ToolPolicy::NativeWebSearch,
             queue: VecDeque::new(),
@@ -757,7 +776,7 @@ fn forget_transcript(config: &Path, workspace: &Path, session: &str) -> io::Resu
             continue;
         }
         let transcript = project.path().join(format!("{session}.jsonl"));
-        if transcript_written_for_workspace(&transcript, session, workspace) {
+        if transcript_written_for_workspace(&transcript, session, workspace)? {
             transcripts.push((transcript, project.path().join(session)));
         }
     }
@@ -777,9 +796,14 @@ fn forget_transcript(config: &Path, workspace: &Path, session: &str) -> io::Resu
 }
 
 /// Whether the first record of `transcript` that says where it ran names
-/// `session` and the application's `workspace`.
-fn transcript_written_for_workspace(transcript: &Path, session: &str, workspace: &Path) -> bool {
-    forget::head_lines(transcript).is_some_and(|lines| {
+/// `session` and the application's `workspace`. One that can't be read is an
+/// error: it may be the application's.
+fn transcript_written_for_workspace(
+    transcript: &Path,
+    session: &str,
+    workspace: &Path,
+) -> io::Result<bool> {
+    Ok(forget::head_lines(transcript)?.is_some_and(|lines| {
         lines
             .iter()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -791,7 +815,7 @@ fn transcript_written_for_workspace(transcript: &Path, session: &str, workspace:
                         .and_then(serde_json::Value::as_str)
                         .is_some_and(|cwd| forget::same_directory(cwd, workspace))
             })
-    })
+    }))
 }
 
 enum StatusCheck {
@@ -1034,6 +1058,9 @@ struct Turn {
     /// Bounds mid-run upgrade retries so a continuously changing executable
     /// cannot loop.
     upgrade_retried: bool,
+    /// What a readiness check approved this turn on: compared again before the
+    /// question is sent a second time.
+    evidence: Option<crate::readiness::Evidence>,
     disable_ultrathink: bool,
     native_search: bool,
     queue: VecDeque<Update>,
@@ -1081,6 +1108,14 @@ impl Turn {
         let Ok(workspace) = self.launch.workspace() else {
             return self.end(Update::Failed(NO_WORKSPACE));
         };
+        if relaunch
+            && self
+                .evidence
+                .as_ref()
+                .is_some_and(|evidence| !evidence.holds())
+        {
+            return self.end(Update::Failed(crate::readiness::CHANGED));
+        }
         self.launch_stamp = FileStamp::read(&self.executable).ok().flatten();
         let args = claude_args_for_session(
             self.resume.as_deref(),

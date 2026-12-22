@@ -45,12 +45,19 @@ impl Key {
         files: impl IntoIterator<Item = PathBuf>,
         capabilities: Capabilities,
     ) -> Option<Self> {
-        let mut watched = vec![(
-            executable.to_owned(),
-            FileStamp::read(executable).ok()?,
-            None,
-        )];
-        watched[0].1.as_ref()?;
+        let stamp = FileStamp::read(executable).ok()??;
+        let mut key = Self::of_files(files, capabilities)?;
+        key.files
+            .insert(0, (executable.to_owned(), Some(stamp), None));
+        Some(key)
+    }
+
+    /// [`Key::watch`] for files alone, whichever program reads them.
+    pub(crate) fn of_files(
+        files: impl IntoIterator<Item = PathBuf>,
+        capabilities: Capabilities,
+    ) -> Option<Self> {
+        let mut watched = Vec::new();
         for path in files {
             let stamp = if path.is_dir() {
                 FileStamp::read_directory(&path).ok()?
@@ -83,6 +90,48 @@ impl Key {
     /// the entire file, defines readiness. None records a missing file.
     pub(crate) fn with_projection(mut self, path: PathBuf, digest: Option<u64>) -> Self {
         self.files.push((path, None, digest));
+        self
+    }
+}
+
+/// What a readiness check approved a turn on. An adapter that runs anything
+/// else first, such as Codex listing its tool servers, asks again at the last
+/// moment before the turn itself starts.
+pub struct Evidence {
+    provider: Rc<dyn Provider>,
+    /// `None` when the account's files could not be fingerprinted: then there is
+    /// nothing to compare, as for the check itself.
+    key: Option<Key>,
+    invalidations: Rc<Cell<u64>>,
+    generation: u64,
+}
+
+impl Evidence {
+    /// Whether the account and configuration are still the ones that were
+    /// approved, and nothing has revoked the approval.
+    pub fn holds(&self) -> bool {
+        self.invalidations.get() == self.generation
+            && (self.key.is_none() || self.provider.readiness_key() == self.key)
+    }
+}
+
+pub(crate) const CHANGED: Failure = Failure {
+    code: ErrorCode::ProviderFailed,
+    reason: "READINESS_CHANGED",
+    retryable: true,
+};
+
+/// A readiness check that can say what it approved, once it has completed.
+trait Check: Exchange {
+    fn evidence(&self) -> Option<Evidence>;
+    fn into_exchange(self: Box<Self>) -> Box<dyn Exchange>;
+}
+
+impl Check for Scripted {
+    fn evidence(&self) -> Option<Evidence> {
+        None
+    }
+    fn into_exchange(self: Box<Self>) -> Box<dyn Exchange> {
         self
     }
 }
@@ -124,7 +173,7 @@ impl Ready {
         }
     }
 
-    fn check(&self, freshness: Freshness) -> Box<dyn Exchange> {
+    fn check(&self, freshness: Freshness) -> Box<dyn Check> {
         let now = Instant::now();
         let max_age = freshness.max_age();
         if max_age == Duration::ZERO {
@@ -244,10 +293,10 @@ impl Provider for Ready {
             .refuses_reasoning_effort_for_model(model, effort)
     }
     fn status(&self) -> Box<dyn Exchange> {
-        self.check(Freshness::Fresh)
+        self.check(Freshness::Fresh).into_exchange()
     }
     fn readiness(&self, freshness: Freshness) -> Box<dyn Exchange> {
-        self.check(freshness)
+        self.check(freshness).into_exchange()
     }
     fn send(&self, turn: Turn) -> Box<dyn Exchange> {
         self.track(self.provider.send(turn))
@@ -522,13 +571,28 @@ impl Exchange for Subscriber {
     }
 }
 
+impl Check for Subscriber {
+    fn evidence(&self) -> Option<Evidence> {
+        let flight = self.flight.as_ref()?.borrow();
+        Some(Evidence {
+            provider: Rc::clone(&flight.provider),
+            key: flight.key.clone(),
+            invalidations: Rc::clone(&flight.invalidations),
+            generation: flight.generation,
+        })
+    }
+    fn into_exchange(self: Box<Self>) -> Box<dyn Exchange> {
+        self
+    }
+}
+
 struct CachedHit {
     ready: Ready,
     status: ProviderState,
     at: Instant,
     key: Key,
     freshness: Freshness,
-    inner: Option<Box<dyn Exchange>>,
+    inner: Option<Box<dyn Check>>,
     cursor: u8,
     epoch: u64,
 }
@@ -603,6 +667,25 @@ impl Exchange for CachedHit {
     }
 }
 
+impl Check for CachedHit {
+    fn evidence(&self) -> Option<Evidence> {
+        if let Some(inner) = &self.inner {
+            return inner.evidence();
+        }
+        // Completing has just compared the epoch, which every revocation moves.
+        let invalidations = Rc::clone(&self.ready.state.borrow().invalidations);
+        Some(Evidence {
+            provider: Rc::clone(&self.ready.provider),
+            key: Some(self.key.clone()),
+            generation: invalidations.get(),
+            invalidations,
+        })
+    }
+    fn into_exchange(self: Box<Self>) -> Box<dyn Exchange> {
+        self
+    }
+}
+
 struct Tracked {
     exchange: Box<dyn Exchange>,
     state: Weak<RefCell<State>>,
@@ -635,7 +718,7 @@ impl Exchange for Tracked {
 }
 
 struct PreparedSend {
-    check: Option<Box<dyn Exchange>>,
+    check: Option<Box<dyn Check>>,
     provider: Rc<dyn Provider>,
     turn: Option<Turn>,
     running: Option<Box<dyn Exchange>>,
@@ -664,8 +747,9 @@ impl Exchange for PreparedSend {
             }
             Update::Completed => {
                 // Both cached and shared checks validate age/configuration
-                // at this boundary, immediately before the turn is launched.
-                self.check.take();
+                // at this boundary. An adapter with work of its own to do before
+                // the launch gets the evidence, to validate again after it.
+                let evidence = self.check.take().and_then(|check| check.evidence());
                 let status = self.status.take();
                 let error = match status.as_ref().map(|s| (s.availability, s.authentication)) {
                     Some((Availability::Available, Authentication::Authenticated)) => {
@@ -693,7 +777,11 @@ impl Exchange for PreparedSend {
                         retryable: code == ErrorCode::ProviderFailed,
                     }));
                 }
-                self.running = Some(self.provider.send(self.turn.take().unwrap()));
+                let turn = self.turn.take().unwrap();
+                self.running = Some(match evidence {
+                    Some(evidence) => self.provider.send_approved(turn, evidence),
+                    None => self.provider.send(turn),
+                });
                 self.running.as_mut().unwrap().next(deadline)
             }
             terminal => {

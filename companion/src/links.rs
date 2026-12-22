@@ -121,10 +121,38 @@ fn lock(root: &Path) -> io::Result<std::fs::File> {
     }
 }
 
+/// Makes `grant` its app's grant, and removes the links made under the one it
+/// replaces, with their keys. Returns that one and how many links it had.
+///
+/// Both happen under the links' lock. A link is stored under the same lock and
+/// only for the current grant, so one made under the new grant always comes
+/// after this, and one made under the old grant never does.
+pub fn replace_grant(
+    root: &Path,
+    grant: &config::Grant,
+) -> io::Result<(Option<config::Grant>, usize)> {
+    let _lock = lock(root)?;
+    let replaced = config::load_grant(root, &grant.app).ok();
+    let links = replaced
+        .as_ref()
+        .and_then(|old| load(root, old).ok())
+        .map_or(0, |links| links.len());
+    config::write_private(
+        &config::app_path(root, &grant.app)?,
+        &serde_json::to_vec_pretty(grant)?,
+    )?;
+    remove_stored(root, &grant.app)?;
+    Ok((replaced, links))
+}
+
 /// Removes the stored links of `app`, with their keys, once the grant they were
-/// made under has been revoked or replaced.
+/// made under has been revoked.
 pub fn forget(root: &Path, app: &str) -> io::Result<()> {
     let _lock = lock(root)?;
+    remove_stored(root, app)
+}
+
+fn remove_stored(root: &Path, app: &str) -> io::Result<()> {
     match std::fs::remove_file(store_path(root, app)?) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),

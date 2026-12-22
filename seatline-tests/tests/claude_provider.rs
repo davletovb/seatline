@@ -1302,3 +1302,32 @@ fn an_administrator_s_tool_servers_are_reported_before_and_when_a_turn_is_sent()
         "{updates:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_transcript_that_cannot_be_read_is_not_reported_as_forgotten() {
+    let claude = FakeClaude::install(FIXTURES, "answers", "signed-in");
+    let config = claude.dir.join("claude-config");
+    let adapter = claude.adapter_with_env([(
+        OsString::from("CLAUDE_CONFIG_DIR"),
+        config.clone().into_os_string(),
+    )]);
+    let session = session_of(&run_to_end(adapter.send(ask("first")).as_mut())).unwrap();
+    let workspace = std::fs::canonicalize(claude.dir.join("claude-work")).unwrap();
+    let saved = config
+        .join("projects/-my-app-claude-workspace")
+        .join(format!("{session}.jsonl"));
+    transcript(&saved, &session, &workspace);
+    let forget = || {
+        (adapter
+            .cleanup_sessions(std::slice::from_ref(&session))
+            .work)()
+    };
+    let (result, enforced) = support::without_access(&saved, forget);
+    if enforced {
+        assert!(result.is_err());
+        assert!(saved.exists());
+    }
+    forget().unwrap();
+    assert!(!saved.exists());
+}

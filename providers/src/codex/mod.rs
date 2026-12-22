@@ -334,26 +334,8 @@ impl Provider for Codex {
         self.launch.workspace().ok()?;
         let mut files = Vec::new();
         if let Some(home) = codex_home(&self.launch) {
-            files.extend([
-                home.join("auth.json"),
-                home.join("config.toml"),
-                home.clone(),
-            ]);
-            if home.exists() {
-                for (count, entry) in std::fs::read_dir(home).ok()?.enumerate() {
-                    if count >= 256 {
-                        return None;
-                    }
-                    let entry = entry.ok()?;
-                    if entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|n| n.ends_with(".config.toml"))
-                    {
-                        files.push(entry.path());
-                    }
-                }
-            }
+            files = config_files(&home)?;
+            files.extend([home.join("auth.json"), home]);
         }
         files.sort();
         files.dedup();
@@ -431,9 +413,14 @@ impl Provider for Codex {
         let sessions = sessions.to_vec();
         Cleanup::new(
             move || {
-                let Some(home) = home.filter(|home| home.exists()) else {
+                let Some(home) = home else {
                     return Ok(());
                 };
+                // Only a directory that is certainly not there holds nothing:
+                // one that can't be looked at may still hold everything.
+                if !home.try_exists()? {
+                    return Ok(());
+                }
                 // One that fails doesn't keep the others; the failure is
                 // still reported, so the application's retry covers it.
                 let mut result = Ok(());
@@ -448,7 +435,25 @@ impl Provider for Codex {
         )
     }
 
+    fn send_approved(
+        &self,
+        request: TurnRequest,
+        evidence: crate::readiness::Evidence,
+    ) -> Box<dyn Exchange> {
+        self.send_checked(request, Some(evidence))
+    }
+
     fn send(&self, request: TurnRequest) -> Box<dyn Exchange> {
+        self.send_checked(request, None)
+    }
+}
+
+impl Codex {
+    fn send_checked(
+        &self,
+        request: TurnRequest,
+        evidence: Option<crate::readiness::Evidence>,
+    ) -> Box<dyn Exchange> {
         let Some(executable) = self.executable() else {
             return Box::new(Scripted::failed(NOT_INSTALLED));
         };
@@ -474,6 +479,9 @@ impl Provider for Codex {
             disable_agents: restrict_tools,
             ignore_rules: false,
             servers: Vec::new(),
+            listed_from: None,
+            server_rechecks: 0,
+            evidence,
             skip_usage_upload: self.skip_usage_upload,
             version_rechecks: 0,
             context_turn: request.tools == ToolPolicy::None,
@@ -511,6 +519,29 @@ impl Provider for Codex {
         }
         Box::new(turn)
     }
+}
+
+/// The configuration files in Codex's directory, there or not. `None` if they
+/// can't be listed.
+fn config_files(home: &Path) -> Option<Vec<PathBuf>> {
+    let mut files = vec![home.join("config.toml")];
+    if home.exists() {
+        for (count, entry) in std::fs::read_dir(home).ok()?.enumerate() {
+            if count >= 256 {
+                return None;
+            }
+            let entry = entry.ok()?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".config.toml"))
+            {
+                files.push(entry.path());
+            }
+        }
+    }
+    files.sort();
+    Some(files)
 }
 
 /// Codex's own directory: `CODEX_HOME`, or `.codex` in the user's home.
@@ -650,7 +681,8 @@ fn delete_thread(
 /// `sessions/YYYY/MM/DD/rollout-…-<thread>.jsonl` and
 /// `archived_sessions/rollout-…-<thread>.jsonl`. Returns those whose
 /// `session_meta` names the thread and records the application's workspace as
-/// where it ran, and how many others there are.
+/// where it ran, and how many others there are. One whose owner can't be told is
+/// an error: it may be the application's.
 fn rollouts(home: &Path, workspace: &Path, thread: &str) -> io::Result<(Vec<PathBuf>, usize)> {
     let suffix = format!("-{thread}.jsonl");
     let (mut ours, mut foreign) = (Vec::new(), 0);
@@ -678,7 +710,7 @@ fn rollouts(home: &Path, workspace: &Path, thread: &str) -> io::Result<(Vec<Path
                     .to_str()
                     .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&suffix))
             {
-                if rollout_written_for_workspace(&path, thread, workspace) {
+                if rollout_written_for_workspace(&path, thread, workspace)? {
                     ours.push(path);
                 } else {
                     foreign += 1;
@@ -689,23 +721,30 @@ fn rollouts(home: &Path, workspace: &Path, thread: &str) -> io::Result<(Vec<Path
     Ok((ours, foreign))
 }
 
-fn rollout_written_for_workspace(path: &Path, thread: &str, workspace: &Path) -> bool {
-    forget::head_lines(path).is_some_and(|lines| {
-        lines
-            .iter()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|record| {
-                record.get("type").and_then(serde_json::Value::as_str) == Some("session_meta")
-            })
-            .and_then(|record| record.get("payload").cloned())
-            .is_some_and(|meta| {
-                meta.get("id").and_then(serde_json::Value::as_str) == Some(thread)
-                    && meta
-                        .get("cwd")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|cwd| forget::same_directory(cwd, workspace))
-            })
-    })
+fn rollout_written_for_workspace(path: &Path, thread: &str, workspace: &Path) -> io::Result<bool> {
+    let Some(lines) = forget::head_lines(path)? else {
+        return Ok(false);
+    };
+    let meta = lines
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| {
+            record.get("type").and_then(serde_json::Value::as_str) == Some("session_meta")
+        })
+        .and_then(|record| record.get("payload").cloned())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a saved session does not say whose it is",
+            )
+        })?;
+    Ok(
+        meta.get("id").and_then(serde_json::Value::as_str) == Some(thread)
+            && meta
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|cwd| forget::same_directory(cwd, workspace)),
+    )
 }
 
 /// The settings that leave a restricted turn without Codex's own tools.
@@ -968,6 +1007,11 @@ struct Turn {
     ignore_rules: bool,
     /// The tool servers Codex would start, each switched off for this turn.
     servers: Vec<String>,
+    /// The configuration `servers` was listed from.
+    listed_from: Option<crate::readiness::Key>,
+    server_rechecks: u8,
+    /// What a readiness check approved this turn on.
+    evidence: Option<crate::readiness::Evidence>,
     skip_usage_upload: bool,
     /// Bounds re-checking `--version` if the executable is replaced mid-probe.
     version_rechecks: u8,
@@ -1033,6 +1077,36 @@ impl Turn {
         self.ignore_rules = caps.ignore_rules;
     }
 
+    /// The configuration Codex would list its tool servers from now. `None` if
+    /// it can't be fingerprinted, which can't show a change either.
+    fn server_configuration(&self) -> Option<crate::readiness::Key> {
+        let mut files = match codex_home(&self.launch) {
+            Some(home) => config_files(&home)?,
+            None => Vec::new(),
+        };
+        if cfg!(unix) {
+            files.extend(
+                ["config.toml", "managed_config.toml"]
+                    .map(|name| Path::new("/etc/codex").join(name)),
+            );
+        }
+        crate::readiness::Key::of_files(files, CAPABILITIES)
+    }
+
+    /// Codex named its tool servers. If its configuration changed while it did,
+    /// the list may be short of one, so it is asked again, once.
+    fn servers_listed(&mut self, servers: Vec<String>) {
+        if self.server_configuration() != self.listed_from {
+            if self.server_rechecks > 0 {
+                return self.end(Update::Failed(self.tools_unsafe()));
+            }
+            self.server_rechecks += 1;
+            return self.list_servers();
+        }
+        self.servers = servers;
+        self.start();
+    }
+
     /// Checks cached or live `codex --version` for restricted turns so
     /// `-c agents.enabled=false` (`0.145+`) and `--ignore-rules` (`0.122+`)
     /// match the installed executable, then starts `codex exec`.
@@ -1086,6 +1160,7 @@ impl Turn {
         };
         let mut args = isolation_settings(self.disable_agents, self.context_turn);
         args.extend(["mcp", "list", "--json"].map(OsString::from));
+        self.listed_from = self.server_configuration();
         match Process::spawn(&self.launch.command(&workspace, &self.executable, args)) {
             Ok(mut process) => {
                 process.close_stdin();
@@ -1166,6 +1241,15 @@ impl Turn {
                     OsString::from(format!("features.ultrafast_mode={ultrafast}")),
                 ],
             );
+        }
+        // Other launches may have come first (its version, its tool servers), and
+        // the account or its configuration may have changed meanwhile.
+        if self
+            .evidence
+            .take()
+            .is_some_and(|evidence| !evidence.holds())
+        {
+            return self.end(Update::Failed(crate::readiness::CHANGED));
         }
         match Process::spawn(&self.launch.command(&workspace, &self.executable, args)) {
             Ok(mut process) => {
@@ -1468,8 +1552,7 @@ impl Exchange for Turn {
                             .then(|| output::parse_servers(output))
                             .flatten();
                         if let Some(servers) = listed {
-                            self.servers = servers;
-                            self.start();
+                            self.servers_listed(servers);
                         } else {
                             self.end(Update::Failed(self.tools_unsafe()));
                         }

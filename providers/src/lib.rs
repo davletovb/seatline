@@ -205,6 +205,16 @@ pub trait Provider {
         }))
     }
 
+    /// [`Provider::send`] for a turn whose readiness check has completed. An
+    /// adapter that runs anything between this call and the launch must check
+    /// `evidence` again right before it, and fail the turn with
+    /// `READINESS_CHANGED` if it no longer holds. The default suits an adapter
+    /// that launches at once.
+    fn send_approved(&self, turn: Turn, evidence: readiness::Evidence) -> Box<dyn Exchange> {
+        drop(evidence);
+        self.send(turn)
+    }
+
     /// Opaque configuration/file fingerprint. None disables caching. The
     /// wrapper itself scopes immutable environment and workspace settings.
     fn readiness_key(&self) -> Option<readiness::Key> {

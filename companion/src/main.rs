@@ -15,7 +15,9 @@ use seatline_companion::{
     PROTOCOL_VERSION, client,
     config::{self, Grant, NativeAdapter},
     control::{self, Outcome},
-    hub, startup, telemetry, wire,
+    hub,
+    identity::{self, Identity},
+    startup, telemetry, wire,
 };
 use seatline_core::telemetry::Sink;
 use serde_json::{Value, json};
@@ -45,6 +47,9 @@ fn run() -> io::Result<()> {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(error) => return Err(error),
             };
+            // A broker that was killed left these: nothing answers to them.
+            control::withdraw(&root);
+            identity::withdraw(&root);
             #[cfg(unix)]
             if root.join("broker.sock").exists() {
                 std::fs::remove_file(root.join("broker.sock"))?;
@@ -167,14 +172,7 @@ fn run() -> io::Result<()> {
             let _lock = config::lock(&root, "registry.lock")?;
             // Explicit local authorization rotates credentials, cancelling old connections.
             let grant = config::grant_from_args(&args[1], &args[2], &args[3..])?;
-            let replaced = config::load_grant(&root, &grant.app).ok();
-            config::write_private(
-                &config::app_path(&root, &grant.app)?,
-                &serde_json::to_vec_pretty(&grant)?,
-            )?;
-            if seatline_companion::install::executable(&root)?.is_some() {
-                seatline_companion::install::register(&root)?;
-            }
+            let (replaced, unlinked) = seatline_companion::links::replace_grant(&root, &grant)?;
             println!(
                 "Authorized {} for {}: {} extension origin(s), {} website origin(s), {} relay origin(s); provider-default tools {}.",
                 grant.app,
@@ -197,15 +195,14 @@ fn run() -> io::Result<()> {
                         dropped.join(", ")
                     );
                 }
-                // Links made under the old grant no longer work.
-                if !seatline_companion::links::linked(&root, &replaced)
-                    .unwrap_or_default()
-                    .is_empty()
-                {
+                if unlinked > 0 {
                     println!("Its linked browsers must be linked again.");
                 }
             }
-            seatline_companion::links::forget(&root, &grant.app)?;
+            // What can still fail comes last: the grant is already replaced.
+            if seatline_companion::install::executable(&root)?.is_some() {
+                seatline_companion::install::register(&root)?;
+            }
             report_autostart(seatline_companion::autostart::sync(&root, false));
             Ok(())
         }
@@ -506,9 +503,9 @@ async fn serve(
         );
         sink.record(telemetry::broker_record(limits));
     }
-    // One left by a broker that was killed must not vouch for this one before it
-    // listens (`control::listening`).
-    control::withdraw(&root);
+    // Before it listens: whoever reaches this broker may ask it to prove itself.
+    let _published = Published(root.clone());
+    let identity = Identity::publish(&root)?;
     let listener = ListenerOptions::new()
         .name(client::socket_name(&root)?)
         .create_tokio()?;
@@ -524,8 +521,8 @@ async fn serve(
     let stopper = Arc::new(Stopper {
         token: control::publish(&root)?,
         requested: tokio::sync::Notify::new(),
+        identity,
     });
-    let _published = Published(root.clone());
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let refusals = Arc::new(tokio::sync::Semaphore::new(MAX_REFUSALS));
     let apps = PerApp::default();
@@ -582,9 +579,11 @@ async fn serve(
             tokio::spawn(async move {
                 let _refusal = refusal;
                 let mut stream = stream;
-                let first =
-                    tokio::time::timeout(Duration::from_millis(250), wire::read_frame(&mut stream))
-                        .await;
+                let first = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    first_frame(&mut stream, &stopper.identity),
+                )
+                .await;
                 if let Ok(Ok(frame)) = first {
                     if control::is_stop(&frame, &stopper.token) {
                         let said = tokio::time::timeout(
@@ -640,17 +639,20 @@ async fn serve(
     Ok(())
 }
 
-/// What a stop request needs: the token that authorizes it, and the way to tell `serve` to leave.
+/// What a connection can ask of the broker itself: to stop, with the token that authorizes it and the
+/// way to tell `serve` to leave, or to prove who it is.
 struct Stopper {
     token: String,
     requested: tokio::sync::Notify,
+    identity: Identity,
 }
 
-/// Withdraws the published control token when the broker leaves, however it leaves.
+/// Withdraws the published control token and identity when the broker leaves, however it leaves.
 struct Published(PathBuf);
 impl Drop for Published {
     fn drop(&mut self) {
         control::withdraw(&self.0);
+        identity::withdraw(&self.0);
     }
 }
 
@@ -661,7 +663,6 @@ async fn retire(
     root: &std::path::Path,
     hub: &std::sync::mpsc::SyncSender<hub::Command>,
 ) {
-    control::leaving(root);
     drop(listener);
     #[cfg(unix)]
     let _ = std::fs::remove_file(root.join("broker.sock"));
@@ -692,6 +693,17 @@ async fn quiet(hub: &std::sync::mpsc::SyncSender<hub::Command>) -> bool {
     false
 }
 
+/// A connection's first frame that asks for something, after answering a client
+/// that wants proof of who this is.
+async fn first_frame(stream: &mut Stream, identity: &Identity) -> io::Result<Value> {
+    let frame = wire::read_frame(stream).await?;
+    let Some(answer) = identity.answer(&frame) else {
+        return Ok(frame);
+    };
+    wire::write_frame(stream, &answer).await?;
+    wire::read_frame(stream).await
+}
+
 async fn connection_loop(
     mut stream: Stream,
     root: PathBuf,
@@ -701,8 +713,11 @@ async fn connection_loop(
     stopper: Arc<Stopper>,
     apps: &PerApp,
 ) -> io::Result<()> {
-    let auth =
-        tokio::time::timeout(Duration::from_secs(5), wire::read_frame(&mut stream)).await??;
+    let auth = tokio::time::timeout(
+        Duration::from_secs(5),
+        first_frame(&mut stream, &stopper.identity),
+    )
+    .await??;
     // A request to stop the broker takes the place of the app authentication frame.
     if !auth["control"].is_null() {
         if !control::is_stop(&auth, &stopper.token) {

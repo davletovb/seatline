@@ -109,28 +109,31 @@ pub fn tracked_cleanup(
 /// How much of a transcript is read to find where it ran.
 const HEAD_BYTES: u64 = 1024 * 1024;
 
-/// The complete lines within the first megabyte of `path`, or `None` if it
-/// can't be read as a regular file.
-pub fn head_lines(path: &Path) -> Option<Vec<String>> {
-    if !fs::symlink_metadata(path).ok()?.is_file() {
-        return None;
+/// The complete lines within the first megabyte of `path`, or `None` if there
+/// is no regular file there. One that can't be read is an error: what it holds
+/// is not known, and not known to be someone else's.
+pub fn head_lines(path: &Path) -> io::Result<Option<Vec<String>>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        metadata if !metadata.as_ref().is_ok_and(fs::Metadata::is_file) => {
+            return metadata.map(|_| None);
+        }
+        _ => {}
     }
     let mut head = Vec::new();
-    fs::File::open(path)
-        .ok()?
+    fs::File::open(path)?
         .take(HEAD_BYTES)
-        .read_to_end(&mut head)
-        .ok()?;
+        .read_to_end(&mut head)?;
     let complete = head
         .iter()
         .rposition(|&byte| byte == b'\n')
         .map_or(0, |end| end + 1);
-    Some(
+    Ok(Some(
         String::from_utf8_lossy(&head[..complete])
             .lines()
             .map(str::to_owned)
             .collect(),
-    )
+    ))
 }
 
 /// Whether the working directory a provider `recorded` is `workspace`.
@@ -196,7 +199,7 @@ mod tests {
         remove(&dir.join("link")).unwrap();
         assert!(!dir.join("link").exists());
         assert!(dir.join("target/keep").exists());
-        assert_eq!(head_lines(&dir.join("link")), None);
+        assert_eq!(head_lines(&dir.join("link")).unwrap(), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -266,10 +269,11 @@ mod tests {
         let dir = scratch("head");
         fs::write(dir.join("t"), "one\ntwo\npartial").unwrap();
         assert_eq!(
-            head_lines(&dir.join("t")),
+            head_lines(&dir.join("t")).unwrap(),
             Some(vec!["one".to_owned(), "two".to_owned()])
         );
-        assert_eq!(head_lines(&dir), None);
+        assert_eq!(head_lines(&dir).unwrap(), None);
+        assert_eq!(head_lines(&dir.join("gone")).unwrap(), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

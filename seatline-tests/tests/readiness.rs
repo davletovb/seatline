@@ -2,7 +2,7 @@
 mod support;
 
 use seatline_core::protocol::{Authentication, Availability, ProviderState};
-use seatline_core::readiness::{Freshness, Source};
+use seatline_core::readiness::{Freshness, SignInPolicy, Source};
 use seatline_core::turn::{
     Message, ReasoningEffort, Role, SessionPolicy, SignInClassification, ToolPolicy, Turn,
 };
@@ -592,5 +592,204 @@ fn all_providers_distinguish_missing_executables_from_an_unavailable_workspace()
             provider.id()
         );
         assert_eq!(state(&updates).authentication, Authentication::Unknown);
+    }
+}
+
+/// A Codex with its own home, signed in with a subscription.
+fn subscribed_codex(mcp: &str) -> (FakeCodex, Ready) {
+    let fake = FakeCodex::install(FIXTURES, "answers", "subscription");
+    independent_executable(&fake.dir, FakeCodex::file_name());
+    fake.also(&format!("mcp={mcp}"));
+    let home = fake.dir.join("isolated-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("auth.json"), "a subscription").unwrap();
+    std::fs::write(home.join("config.toml"), "").unwrap();
+    let ready = Ready::new(fake.adapter_with_env([("CODEX_HOME".into(), home.into_os_string())]));
+    (fake, ready)
+}
+
+fn question(tools: ToolPolicy) -> Turn {
+    Turn {
+        messages: vec![Message {
+            role: Role::User,
+            text: "hi".into(),
+        }],
+        session: SessionPolicy::Ephemeral,
+        tools,
+        system: None,
+        model: None,
+        reasoning_effort: None,
+        service_tier: None,
+        check_sign_in: false,
+        continuation: None,
+        cleanup_group: None,
+    }
+}
+
+fn subscription_only() -> SignInPolicy {
+    SignInPolicy::try_from(vec![SignInClassification::Subscription]).unwrap()
+}
+
+fn codex_runs(fake: &FakeCodex) -> Vec<String> {
+    let mut runs = fake.invocations();
+    runs.retain(|line| line.starts_with("exec "));
+    runs
+}
+
+fn failed_with(updates: &[Update]) -> Option<(&'static str, bool)> {
+    match updates.last() {
+        Some(Update::Failed(failure)) => Some((failure.reason, failure.retryable)),
+        _ => None,
+    }
+}
+
+#[test]
+fn an_account_changed_while_codex_lists_its_tool_servers_is_not_sent_the_question() {
+    let _fixture = fixture_lifetime();
+    for freshness in [Freshness::Fresh, CACHED] {
+        let (fake, ready) = subscribed_codex("account-changes");
+        if freshness == CACHED {
+            // The policy is then satisfied from the cache.
+            run_to_end(ready.prepare(CACHED).as_mut());
+        }
+        let updates = run_to_end(
+            ready
+                .send_with_readiness_policy(
+                    question(ToolPolicy::None),
+                    freshness,
+                    subscription_only(),
+                )
+                .as_mut(),
+        );
+        assert_eq!(
+            failed_with(&updates),
+            Some(("READINESS_CHANGED", true)),
+            "{updates:?}"
+        );
+        assert!(!updates.contains(&Update::Launched), "{updates:?}");
+        assert!(codex_runs(&fake).is_empty(), "Codex got the question");
+
+        // Asking again checks the account there is now, and the policy decides.
+        let updates = run_to_end(
+            ready
+                .send_with_readiness_policy(
+                    question(ToolPolicy::None),
+                    freshness,
+                    subscription_only(),
+                )
+                .as_mut(),
+        );
+        assert_eq!(
+            failed_with(&updates),
+            Some(("SIGN_IN_POLICY_DENIED", false))
+        );
+        assert!(codex_runs(&fake).is_empty());
+    }
+}
+
+#[test]
+fn an_account_changed_or_revoked_while_codex_is_asked_its_version_is_not_sent_the_question() {
+    let _fixture = fixture_lifetime();
+    for revoked in [false, true] {
+        let (fake, ready) = subscribed_codex("");
+        fake.set_version("answers", "subscription", "slow-0.171.0");
+        let mut turn = ready.send_with_readiness_policy(
+            question(ToolPolicy::None),
+            Freshness::Fresh,
+            subscription_only(),
+        );
+        let give_up = std::time::Instant::now() + Duration::from_secs(10);
+        while !fake.invocations().concat().contains("--version") {
+            assert!(std::time::Instant::now() < give_up);
+            turn.next(std::time::Instant::now() + Duration::from_millis(10));
+        }
+        if revoked {
+            ready.invalidate_readiness();
+        } else {
+            std::fs::write(fake.dir.join("isolated-home/auth.json"), "an API key").unwrap();
+        }
+        let updates = run_to_end(turn.as_mut());
+        assert_eq!(failed_with(&updates), Some(("READINESS_CHANGED", true)));
+        assert!(codex_runs(&fake).is_empty());
+    }
+}
+
+#[test]
+fn a_tool_server_added_while_codex_lists_them_is_switched_off_too() {
+    let _fixture = fixture_lifetime();
+    let (fake, ready) = subscribed_codex("server-added");
+    let updates = run_to_end(ready.send(question(ToolPolicy::None)).as_mut());
+    assert_eq!(updates.last(), Some(&Update::Completed), "{updates:?}");
+    let runs = codex_runs(&fake);
+    assert_eq!(runs.len(), 1);
+    assert!(
+        runs[0].contains("mcp_servers.late.enabled=false"),
+        "{runs:?}"
+    );
+
+    // A configuration that never stays the same is not trusted.
+    let (fake, ready) = subscribed_codex("always-changing");
+    let updates = run_to_end(ready.send(question(ToolPolicy::None)).as_mut());
+    assert_eq!(
+        failed_with(&updates).map(|(reason, _)| reason),
+        Some("TOOL_ISOLATION_UNAVAILABLE")
+    );
+    assert!(codex_runs(&fake).is_empty());
+}
+
+#[test]
+fn an_unchanged_account_is_sent_the_question_once_after_its_check() {
+    let _fixture = fixture_lifetime();
+    for freshness in [Freshness::Fresh, CACHED, CACHED] {
+        let (fake, ready) = subscribed_codex("docs");
+        for tools in [ToolPolicy::None, ToolPolicy::ProviderDefault] {
+            let updates = run_to_end(
+                ready
+                    .send_with_readiness_policy(question(tools), freshness, subscription_only())
+                    .as_mut(),
+            );
+            assert_eq!(updates.last(), Some(&Update::Completed), "{updates:?}");
+        }
+        assert_eq!(codex_runs(&fake).len(), 2);
+    }
+}
+
+#[test]
+fn a_claude_that_must_be_asked_again_is_not_when_its_account_changed_meanwhile() {
+    let _fixture = fixture_lifetime();
+    for change in [false, true] {
+        let fake = FakeClaude::install(FIXTURES, "slow-no-safe-mode-option", "signed-in");
+        independent_executable(&fake.dir, FakeClaude::file_name());
+        let config = fake.dir.join("isolated-config");
+        std::fs::create_dir_all(&config).unwrap();
+        let ready = Ready::new(
+            fake.adapter_with_env([(
+                OsString::from("CLAUDE_CONFIG_DIR"),
+                config.clone().into_os_string(),
+            )])
+            .with_isolated_launch(true),
+        );
+        let mut turn = ready.send_with_readiness(question(ToolPolicy::None), Freshness::Fresh);
+        let runs = |fake: &FakeClaude| {
+            let mut runs = fake.invocations();
+            runs.retain(|run| !run.starts_with("auth "));
+            runs.len()
+        };
+        let give_up = std::time::Instant::now() + Duration::from_secs(10);
+        while runs(&fake) == 0 {
+            assert!(std::time::Instant::now() < give_up);
+            turn.next(std::time::Instant::now() + Duration::from_millis(10));
+        }
+        if change {
+            std::fs::write(config.join(".credentials.json"), "someone else").unwrap();
+        }
+        let updates = run_to_end(turn.as_mut());
+        if change {
+            assert_eq!(failed_with(&updates), Some(("READINESS_CHANGED", true)));
+            assert_eq!(runs(&fake), 1);
+        } else {
+            assert_eq!(updates.last(), Some(&Update::Completed), "{updates:?}");
+            assert_eq!(runs(&fake), 2);
+        }
     }
 }

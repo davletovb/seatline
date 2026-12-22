@@ -192,3 +192,47 @@ fn asking_for_help_succeeds_and_a_mistyped_command_fails() {
     assert!(!ok && shown.is_empty());
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // Runs the built binary, never provider execution.
+fn a_new_grant_and_the_end_of_the_old_links_are_one_step() {
+    let root = root();
+    assert!(authorize(&root, &WEB_APP).status.success());
+    let old = config::load_grant(&root, "my_app").unwrap().token;
+    let stored = store_link(&root, "my_app");
+
+    // Another command is storing a link, so `authorize` has to wait.
+    let links = config::lock(&root, "links.lock").unwrap();
+    let mut waiting = Command::new(EXE)
+        .env("SEATLINE_DATA_DIR", &root)
+        .arg("authorize")
+        .args(WEB_APP)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(waiting.try_wait().unwrap().is_none(), "it did not wait");
+    // Were the new grant in force already, a link stored for it now would be
+    // removed when the wait ends.
+    assert_eq!(config::load_grant(&root, "my_app").unwrap().token, old);
+    drop(links);
+    assert!(waiting.wait().unwrap().success());
+    assert_ne!(config::load_grant(&root, "my_app").unwrap().token, old);
+    assert!(!stored.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn old_links_are_gone_even_if_registering_with_the_browser_then_fails() {
+    let root = root();
+    assert!(authorize(&root, &WEB_APP).status.success());
+    let old = config::load_grant(&root, "my_app").unwrap().token;
+    let stored = store_link(&root, "my_app");
+    // Not an absolute path: registering refuses it.
+    std::fs::write(root.join("companion-executable"), "nowhere").unwrap();
+    let again = authorize(&root, &WEB_APP);
+    assert!(!again.status.success(), "{again:?}");
+    assert_ne!(config::load_grant(&root, "my_app").unwrap().token, old);
+    assert!(!stored.exists(), "the old key is still on disk");
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -157,6 +157,11 @@ to pair again.
 IPC protocol 1 (local socket or pipe) uses four-byte little-endian length-prefixed UTF-8 JSON, max 1 MiB.
 Authenticate with `{version:1,app,token}`; receive `{type:"ready",version:1}`.
 Requests carry `id`, `provider`, `method`, `params`; responses carry `id`, `event`.
+`forget` completes only once nothing of the sessions is left. If what a provider
+saved can't be read, or doesn't say whose it is, it fails with the retryable
+`CLEANUP_FAILED` and the sessions keep their handles, so the same request can be
+made again.
+
 Methods: `status`, `send` (neutral Turn), `forget` (`sessions`), `cleanup`
 (`group`), `cancel` (`target`, confined to the same connection). Random broker
 session tokens replace raw provider handles and cannot cross app/provider scope.
@@ -316,6 +321,21 @@ instead of waiting for it; end that one process by hand once (macOS and Linux:
 `pkill -f "seatline-companion serve"`; Windows: end `seatline-companion.exe` in Task
 Manager). Native-host processes that Chrome started for extensions are separate
 from the broker and keep running until Chrome closes their port.
+
+## How a client knows the broker
+
+On Windows anyone on the computer can create a pipe with a name that is free, so
+what answers there may be another user's program. Before a client sends its app's
+token it asks for proof: `{"version":1,"identify":NONCE}` with 64 random hexadecimal
+digits. The broker answers `{"type":"identity","proof":...}`, the HMAC-SHA-256 (in
+hexadecimal) of `seatline broker identity 1:` and the nonce, under a random secret
+it makes at every start and keeps in `broker-identity`, readable by the current user
+only. The secret itself is never sent. A client that gets no valid proof sends
+nothing else. On macOS and Linux the socket is in a directory only this user can
+enter, so clients there do not ask, though the broker answers if they do.
+
+On Windows a broker from before this check is refused, so an application that was
+updated cannot use it until it has ended: `install` and `stop` end it.
 
 ## Codex's usage upload
 

@@ -96,7 +96,7 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
         command = rest;
     }
     match command.first().map(String::as_str) {
-        Some("mcp") => return list_servers(&setting("mcp")),
+        Some("mcp") => return list_servers(&dir, &setting("mcp")),
         Some("delete") => {
             let thread = command.last().map(String::as_str).unwrap_or_default();
             return delete(&setting("delete"), thread);
@@ -120,8 +120,41 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
     }
 }
 
-fn list_servers(behavior: &str) -> ExitCode {
+fn list_servers(dir: &Path, behavior: &str) -> ExitCode {
+    let home = || {
+        std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+    };
     match behavior {
+        // Someone signs in with an API key while Codex reads its configuration.
+        "account-changes" => {
+            let _ = std::fs::write(home().join("auth.json"), "an API key");
+            let _ = std::fs::write(
+                dir.join("codex-scenario"),
+                "exec=answers\nlogin=signed-in\n",
+            );
+            return empty_list();
+        }
+        // A server is added after Codex read its configuration: this list lacks
+        // it, the next one has it.
+        "server-added" => {
+            let config = home().join("config.toml");
+            if std::fs::read_to_string(&config).is_ok_and(|text| text.contains("late")) {
+                let _ = writeln!(
+                    io::stdout(),
+                    "{}",
+                    json!([{"name": "late", "enabled": true}])
+                );
+                return ExitCode::SUCCESS;
+            }
+            let _ = std::fs::write(config, "[mcp_servers.late]\n");
+            return empty_list();
+        }
+        "always-changing" => {
+            append(&home().join("config.toml"), "# again\n");
+            return empty_list();
+        }
         "hangs" => hang(),
         "fails" => return ExitCode::from(1),
         "garbled" => {
@@ -136,6 +169,11 @@ fn list_servers(behavior: &str) -> ExitCode {
         .map(|name| json!({"name": name, "enabled": true}))
         .collect();
     let _ = writeln!(io::stdout(), "{}", json!(servers));
+    ExitCode::SUCCESS
+}
+
+fn empty_list() -> ExitCode {
+    let _ = writeln!(io::stdout(), "[]");
     ExitCode::SUCCESS
 }
 

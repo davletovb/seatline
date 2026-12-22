@@ -1583,3 +1583,69 @@ fn codex_s_usage_upload_is_switched_off_only_when_asked() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_conversation_that_cannot_be_looked_at_is_not_reported_as_forgotten() {
+    let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+    let (adapter, thread, saved, database) = kept_conversation(&codex);
+    let sessions = std::slice::from_ref(&thread);
+    let forget = || (adapter.cleanup_sessions(sessions).work)();
+
+    // The rollout itself, the directories above it, and all of them together.
+    let home = codex.dir.join("kept-codex-home");
+    for hidden in [saved.as_path(), saved.parent().unwrap(), &codex.dir] {
+        let (result, enforced) = support::without_access(hidden, forget);
+        if enforced {
+            assert!(
+                result.is_err(),
+                "{hidden:?} was taken for nothing to forget"
+            );
+            assert!(saved.exists() && database.exists(), "{hidden:?}");
+        } else {
+            // Root read it after all: put it back for the next round.
+            result.unwrap();
+            rollout(&saved, &thread, &workspace(&codex));
+            std::fs::write(&database, "the prompt and the answer").unwrap();
+        }
+    }
+
+    // Also as root: a home that can't be resolved is not a home that is gone.
+    let away = codex.dir.join("moved-home");
+    std::fs::rename(&home, &away).unwrap();
+    std::os::unix::fs::symlink(&home, &home).unwrap();
+    assert!(forget().is_err(), "an unresolvable home was taken for none");
+    std::fs::remove_file(&home).unwrap();
+    std::fs::rename(&away, &home).unwrap();
+
+    // With access back, the same request finishes the job.
+    forget().unwrap();
+    assert!(!saved.exists() && !database.exists());
+
+    // And a home that is really gone holds nothing.
+    std::fs::remove_dir_all(&home).unwrap();
+    forget().unwrap();
+}
+
+#[test]
+fn a_saved_session_that_does_not_say_whose_it_is_is_not_taken_for_someone_else_s() {
+    let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+    let (adapter, thread, saved, database) = kept_conversation(&codex);
+    let whole = std::fs::read(&saved).unwrap();
+    for cut in [
+        "",
+        "{\"type\":\"session_me",
+        "{\"type\":\"response_item\"}\n",
+    ] {
+        std::fs::write(&saved, cut).unwrap();
+        let sessions = std::slice::from_ref(&thread);
+        assert!(
+            (adapter.cleanup_sessions(sessions).work)().is_err(),
+            "{cut}"
+        );
+        assert!(saved.exists() && database.exists(), "{cut}");
+    }
+    std::fs::write(&saved, whole).unwrap();
+    (adapter.cleanup_sessions(&[thread]).work)().unwrap();
+    assert!(!saved.exists() && !database.exists());
+}
