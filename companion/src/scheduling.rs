@@ -71,6 +71,10 @@ pub struct Policy {
     /// the provider's own configuration in charge keeps them. Not a scheduling
     /// limit: it lives here because this is the owner's one broker-wide file.
     pub claude_isolation: bool,
+    /// Start Codex with its own usage analytics off, which it otherwise uploads
+    /// after each answer before the turn can end. On by default; `false` lets
+    /// Codex upload it.
+    pub codex_skip_usage_upload: bool,
 }
 
 impl Default for Policy {
@@ -84,6 +88,7 @@ impl Default for Policy {
             interactive_burst: 3,
             queue_timeout_ms: 30_000,
             claude_isolation: false,
+            codex_skip_usage_upload: true,
         }
     }
 }
@@ -91,9 +96,15 @@ impl Default for Policy {
 impl Policy {
     pub(crate) fn load(root: &Path) -> io::Result<Self> {
         let policy = match std::fs::read(root.join("scheduling.json")) {
-            Ok(bytes) => serde_json::from_slice::<Self>(&bytes).map_err(io::Error::other)?,
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes)
+                .map_err(|e| io::Error::other(format!("scheduling.json is not valid: {e}")))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
-            Err(e) => return Err(e),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot read scheduling.json: {e}"),
+                ));
+            }
         };
         policy.validate()?;
         Ok(policy)
@@ -117,6 +128,10 @@ impl Policy {
             ("interactive_burst", self.interactive_burst as u64),
             ("queue_timeout_ms", self.queue_timeout_ms),
             ("claude_isolation", u64::from(self.claude_isolation)),
+            (
+                "codex_skip_usage_upload",
+                u64::from(self.codex_skip_usage_upload),
+            ),
             ("ledger_capacity", crate::ledger::CAPACITY as u64),
             ("cleanup_workers", 2),
             ("cleanup_capacity", 32),
@@ -134,7 +149,9 @@ impl Policy {
             || !(1..=8).contains(&self.interactive_burst)
             || !(1..=900_000).contains(&self.queue_timeout_ms)
         {
-            return Err(io::Error::other("invalid scheduling policy"));
+            return Err(io::Error::other(
+                "scheduling.json is not valid: a limit is out of range",
+            ));
         }
         Ok(())
     }
@@ -204,6 +221,17 @@ mod tests {
             let policy: Policy = serde_json::from_value(serde_json::json!({field: 3})).unwrap();
             assert!(policy.validate().is_err(), "{field}");
         }
+    }
+
+    #[test]
+    fn codex_s_usage_upload_is_skipped_unless_the_owner_wants_it() {
+        assert_eq!(Policy::default().limits()["codex_skip_usage_upload"], 1);
+        // A file that says nothing about it leaves it skipped.
+        let silent: Policy = serde_json::from_str(r#"{"max_running":4}"#).unwrap();
+        assert!(silent.codex_skip_usage_upload);
+        let upload: Policy = serde_json::from_str(r#"{"codex_skip_usage_upload":false}"#).unwrap();
+        assert!(upload.validate().is_ok());
+        assert_eq!(upload.limits()["codex_skip_usage_upload"], 0);
     }
 
     #[test]

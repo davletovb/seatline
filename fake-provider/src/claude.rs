@@ -151,6 +151,15 @@ fn print_mode(dir: &Path, args: &[String], behavior: &str) -> io::Result<ExitCod
         return Ok(ExitCode::from(2));
     }
 
+    // What Claude says when an administrator has set its tool servers.
+    if behavior == "managed-tool-servers" {
+        let _ = writeln!(
+            io::stderr(),
+            "You cannot use --strict-mcp-config when an enterprise MCP config is present"
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+
     // `exits-after-<ms>` answers, and `fails-after-<ms>` fails, and either then
     // takes that long to leave, as a CLI does that uploads its own usage analytics on the way
     // out. A launch records its exit only if it is allowed to get that far.

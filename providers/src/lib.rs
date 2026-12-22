@@ -205,6 +205,16 @@ pub trait Provider {
         }))
     }
 
+    /// [`Provider::send`] for a turn whose readiness check has completed. An
+    /// adapter that runs anything between this call and the launch must check
+    /// `evidence` again right before it, and fail the turn with
+    /// `READINESS_CHANGED` if it no longer holds. The default suits an adapter
+    /// that launches at once.
+    fn send_approved(&self, turn: Turn, evidence: readiness::Evidence) -> Box<dyn Exchange> {
+        drop(evidence);
+        self.send(turn)
+    }
+
     /// Opaque configuration/file fingerprint. None disables caching. The
     /// wrapper itself scopes immutable environment and workspace settings.
     fn readiness_key(&self) -> Option<readiness::Key> {
@@ -213,6 +223,13 @@ pub trait Provider {
 
     /// Drop cached evidence after account/config changes or revocation.
     fn invalidate_readiness(&self) {}
+
+    /// Called before a check that must be fresh. Like
+    /// [`Provider::invalidate_readiness`], except that an adapter may keep what
+    /// is a fact about the installed program rather than about the account.
+    fn refresh_readiness(&self) {
+        self.invalidate_readiness();
+    }
 
     /// Starts serving `turn`. A persistent turn reports the native session it
     /// runs in, before `Started`, as an opaque handle.

@@ -4,6 +4,7 @@ pub mod client;
 pub mod config;
 pub mod control;
 pub mod hub;
+pub mod identity;
 mod ledger;
 pub mod remote;
 pub mod scheduling;

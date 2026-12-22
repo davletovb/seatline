@@ -15,6 +15,11 @@
 //!   client to start one more, and a client starts at most
 //!   [`Startup::max_starts`]; one that cannot be started at all (the file is
 //!   missing) is reported at once.
+//! - **A broker that refuses to run.** One that cannot serve because of
+//!   something only its owner can put right, such as a mistake in
+//!   `scheduling.json`, writes why to [`FAILURE_FILE`] and exits with
+//!   [`FAILED_EXIT`]. Starting it again would end the same way, so its client
+//!   reports that reason at once instead of using up the budget.
 //! - **A holder that never finishes.** A client that has waited
 //!   [`Startup::takeover_after`] without a broker, and has started none, starts
 //!   one without the claim. The broker's own lock still keeps one serving, so
@@ -85,6 +90,63 @@ const LAST_DELAY: Duration = Duration::from_millis(100);
 /// The name of the claim's lock file.
 pub const CLAIM_FILE: &str = "start.lock";
 
+/// Where a broker that cannot serve says why, for the client that started it.
+pub const FAILURE_FILE: &str = "startup-error";
+
+/// The exit status of a broker that wrote [`FAILURE_FILE`].
+pub const FAILED_EXIT: i32 = 78;
+
+/// Longest reason read back.
+const MAX_REASON: u64 = 4096;
+
+/// Leaves the reason this broker cannot serve for the client that started it.
+pub fn record_failure(root: &Path, error: &io::Error) {
+    let _ = config::write_private(&root.join(FAILURE_FILE), error.to_string().as_bytes());
+}
+
+/// Removes an earlier broker's reason: this one can serve.
+pub fn clear_failure(root: &Path) {
+    let _ = std::fs::remove_file(root.join(FAILURE_FILE));
+}
+
+/// The error of a broker that cannot serve until its owner changes something.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Seatline companion cannot start: {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether `error` came from a broker that would refuse to run again.
+pub fn is_refusal(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Refused>())
+}
+
+fn recorded_failure(root: &Path) -> io::Error {
+    use std::io::Read;
+    let mut reason = String::new();
+    let read = std::fs::File::open(root.join(FAILURE_FILE))
+        .and_then(|file| file.take(MAX_REASON).read_to_string(&mut reason));
+    if read.is_err() || reason.is_empty() {
+        reason = "it gave no reason".to_owned();
+    }
+    io::Error::other(Refused(reason))
+}
+
+/// What became of a companion this client started.
+#[derive(Debug)]
+pub enum Fate {
+    Running,
+    /// It exited, and another start may do better.
+    Gone,
+    /// It cannot serve until its owner changes something.
+    Refused(io::Error),
+}
+
 /// The right to start the companion, held until dropped.
 pub struct Claim(#[allow(dead_code)] std::fs::File);
 
@@ -97,7 +159,9 @@ pub fn claim(root: &Path) -> io::Result<Option<Claim>> {
     }
 }
 
-/// Starts the companion, detached from this program's stdio. It is told the
+/// Starts the companion, detached from this program: its stdio, and its process
+/// group, because the broker serves every application and a Ctrl+C meant for
+/// the one that happened to start it must not end it. It is told the
 /// data directory this client uses, so the broker it starts is the one the
 /// client then looks for.
 #[allow(clippy::disallowed_methods)] // Starts only the locally configured companion, never a request-supplied executable.
@@ -113,7 +177,9 @@ pub fn start_companion(root: &Path, startup: &Startup) -> io::Result<Child> {
                 "seatline-companion"
             })),
     };
-    Command::new(executable)
+    let mut command = Command::new(executable);
+    detach(&mut command);
+    command
         .arg("serve")
         .env("SEATLINE_DATA_DIR", root)
         .envs(
@@ -128,10 +194,30 @@ pub fn start_companion(root: &Path, startup: &Startup) -> io::Result<Child> {
         .spawn()
 }
 
-/// Whether a companion this client started has exited. One that has is
+#[cfg(unix)]
+fn detach(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(windows)]
+fn detach(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+}
+
+/// What became of the companion this client started. One that has exited is
 /// reaped by asking, so it does not linger as a zombie.
-pub fn exited(child: &mut Child) -> bool {
-    child.try_wait().map_or(true, |status| status.is_some())
+pub fn fate(root: &Path, child: &mut Child) -> Fate {
+    match child.try_wait() {
+        Ok(None) => Fate::Running,
+        Ok(Some(status)) if status.code() == Some(FAILED_EXIT) => {
+            Fate::Refused(recorded_failure(root))
+        }
+        Ok(Some(_)) | Err(_) => Fate::Gone,
+    }
 }
 
 /// One try to reach the broker, cut off at `limit` or the deadline, whichever
@@ -157,15 +243,15 @@ where
 /// Connects, starting the companion if need be and nobody else is.
 ///
 /// `connect` is one attempt to reach the broker, `claim` the attempt to take
-/// the start claim, `start` starts a companion and `exited` says whether one
-/// it started has gone. They are arguments so that the coordination can be
+/// the start claim, `start` starts a companion and `fate` says what became of one
+/// it started. They are arguments so that the coordination can be
 /// tested without processes and without waiting.
 pub async fn start_or_wait<T, Held, Started, Fut>(
     startup: &Startup,
     mut connect: impl FnMut() -> Fut,
     mut claim: impl FnMut() -> io::Result<Option<Held>>,
     mut start: impl FnMut() -> io::Result<Started>,
-    mut exited: impl FnMut(&mut Started) -> bool,
+    mut fate: impl FnMut(&mut Started) -> Fate,
 ) -> io::Result<T>
 where
     Fut: Future<Output = io::Result<T>>,
@@ -188,9 +274,13 @@ where
         }
         // A companion this client started that has gone without listening
         // frees it to start another, if it may.
-        if started.as_mut().is_some_and(&mut exited) {
-            started = None;
-            held = None;
+        match started.as_mut().map(&mut fate) {
+            Some(Fate::Refused(error)) => return Err(error),
+            Some(Fate::Gone) => {
+                started = None;
+                held = None;
+            }
+            Some(Fate::Running) | None => {}
         }
         if started.is_none() && starts < startup.max_starts {
             let mut may_start = held.is_some();
@@ -285,7 +375,7 @@ mod tests {
                 }
                 Ok(world.start_dies.get())
             },
-            |dead| *dead,
+            |dead| if *dead { Fate::Gone } else { Fate::Running },
         )
         .await
     }
@@ -457,7 +547,7 @@ mod tests {
             },
             || Ok(Some(Guard(world.clone()))),
             || -> io::Result<()> { panic!("started a companion that was already up") },
-            |_| false,
+            |_| Fate::Running,
         )
         .await;
         result.unwrap();
@@ -500,7 +590,7 @@ mod tests {
                 std::future::pending::<io::Result<()>>,
                 || Ok(None),
                 || Ok(()),
-                |_| false,
+                |_| Fate::Running,
             ),
         )
         .await
@@ -524,7 +614,7 @@ mod tests {
             },
             || Ok(None),
             || Ok(()),
-            |_| false,
+            |_| Fate::Running,
         )
         .await;
         assert!(result.is_err(), "a late connection was accepted");
@@ -566,7 +656,7 @@ mod tests {
                 world.listening_from.set(Some(Instant::now()));
                 Ok(())
             },
-            |_| false,
+            |_| Fate::Running,
         )
         .await
         .unwrap();
@@ -588,5 +678,26 @@ mod tests {
             1,
             "a companion still starting is waited for"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_companion_that_refuses_to_run_is_reported_at_once_and_not_started_again() {
+        let begun = Instant::now();
+        let starts = Cell::new(0);
+        let error = start_or_wait::<(), (), (), _>(
+            &Startup::default(),
+            || std::future::ready(Err(io::ErrorKind::ConnectionRefused.into())),
+            || Ok(Some(())),
+            || {
+                starts.set(starts.get() + 1);
+                Ok(())
+            },
+            |()| Fate::Refused(io::Error::other("a mistake in scheduling.json")),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("scheduling.json"));
+        assert_eq!(starts.get(), 1);
+        assert!(begun.elapsed() <= LAST_DELAY);
     }
 }

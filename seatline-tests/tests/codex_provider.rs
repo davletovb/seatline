@@ -265,6 +265,7 @@ fn native_search_uses_codex_subscription_search_and_emits_sources() {
         "features.view_image=false",
         "features.image_generation=false",
         "features.sleep_tool=false",
+        "features.goals=false",
         "features.apps=false",
         "features.plugins=false",
         "features.hooks=false",
@@ -346,70 +347,87 @@ fn inactive_plugin_artifacts_do_not_block_browser_context() {
     assert!(invocation.contains("-c features.hooks=false"));
 }
 
+/// Both kinds of turn that run without the user's own tools.
+fn restricted() -> [Turn; 2] {
+    [ToolPolicy::None, ToolPolicy::NativeWebSearch].map(|tools| Turn {
+        tools,
+        ..ask("Summarize")
+    })
+}
+
 #[test]
-fn context_fails_closed_when_user_mcp_servers_are_configured() {
+fn restricted_turns_switch_off_every_tool_server_codex_lists() {
+    // The list is Codex's own, so it covers servers from any configuration: the
+    // machine's as well as the user's.
     let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
-    let home = codex.dir.join("unsafe-codex-home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(
-        home.join("config.toml"),
-        "[mcp_servers.example]\ncommand = \"example-mcp\"\n",
-    )
-    .unwrap();
-    let adapter = codex.adapter_with_env([
-        (OsString::from("CODEX_HOME"), home.into_os_string()),
-        (
-            OsString::from("PATH"),
-            std::env::var_os("PATH").unwrap_or_default(),
-        ),
-    ]);
-    let updates = run_to_end(
-        adapter
-            .send(Turn {
-                tools: ToolPolicy::None,
-                ..ask("Summarize")
-            })
-            .as_mut(),
-    );
-    assert_eq!(
-        failure(&updates),
-        (ErrorCode::InvalidRequest, "TOOL_ISOLATION_UNAVAILABLE")
-    );
-    assert_eq!(
-        adapter.capabilities().tool_isolation,
-        Capability::Unsupported
-    );
-    assert_eq!(adapter.capabilities().web_search, Capability::Unsupported);
+    codex.also("mcp=docs,review_probe-2");
+    let adapter = codex.adapter();
+    for turn in restricted() {
+        let updates = run_to_end(adapter.send(turn).as_mut());
+        assert_eq!(updates.last(), Some(&Update::Completed), "{updates:?}");
+    }
+    let runs = execs(&codex);
+    assert_eq!(runs.len(), 2);
+    for run in &runs {
+        assert!(run.contains("-c mcp_servers.docs.enabled=false"), "{run}");
+        assert!(
+            run.contains("-c mcp_servers.review_probe-2.enabled=false"),
+            "{run}"
+        );
+    }
 
-    let status_updates = run_to_end(adapter.status().as_mut());
-    let Update::Status { status, .. } = &status_updates[0] else {
-        panic!("expected status: {status_updates:?}");
-    };
-    assert_eq!(status.capabilities.tool_isolation, Capability::Unsupported);
-    assert_eq!(status.capabilities.web_search, Capability::Unsupported);
+    // A turn that keeps the user's own setup keeps its servers.
+    let before = codex.invocations().len();
+    run_to_end(adapter.send(ask("plain")).as_mut());
+    let after = codex.invocations()[before..].concat();
+    assert!(!after.contains("mcp"), "{after}");
+}
 
-    let search = run_to_end(
-        adapter
-            .send(Turn {
-                tools: ToolPolicy::NativeWebSearch,
-                ..ask("Search")
-            })
-            .as_mut(),
-    );
-    assert_eq!(
-        failure(&search),
-        (
-            ErrorCode::SearchFailed,
-            "NATIVE_SEARCH_CONFIGURATION_UNSAFE"
-        )
-    );
-    assert!(
-        codex
-            .invocations()
-            .iter()
-            .all(|invocation| !invocation.starts_with("exec ")),
-        "Codex exec ran with unsafe context/search tools"
-    );
+#[test]
+fn restricted_turns_do_not_run_when_a_tool_server_might_stay_on() {
+    for mcp in ["fails", "garbled", "hangs", "has space", "has.dot"] {
+        let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+        codex.also(&format!("mcp={mcp}"));
+        let adapter = codex.adapter_with(Limits {
+            probe: Duration::from_secs(1),
+            ..TEST_LIMITS
+        });
+        let expected = [
+            (ErrorCode::InvalidRequest, "TOOL_ISOLATION_UNAVAILABLE"),
+            (
+                ErrorCode::SearchFailed,
+                "NATIVE_SEARCH_CONFIGURATION_UNSAFE",
+            ),
+        ];
+        for (turn, expected) in restricted().into_iter().zip(expected) {
+            let turn = Turn {
+                check_sign_in: false,
+                ..turn
+            };
+            let updates = run_to_end(adapter.send(turn).as_mut());
+            assert_eq!(failure(&updates), expected, "{mcp}");
+        }
+        assert!(execs(&codex).is_empty(), "{mcp}: Codex ran");
+    }
+}
+
+#[test]
+fn a_restricted_turn_can_be_cancelled_while_the_tool_servers_are_listed() {
+    let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+    codex.also("mcp=hangs");
+    let mut turn = codex.adapter().send(Turn {
+        tools: ToolPolicy::None,
+        check_sign_in: false,
+        ..ask("hi")
+    });
+    let give_up = Instant::now() + Duration::from_secs(4);
+    while !codex.invocations().concat().contains(" mcp list") {
+        assert!(Instant::now() < give_up, "the servers were never listed");
+        assert_eq!(turn.next(Instant::now() + Duration::from_millis(20)), None);
+    }
+    turn.cancel(PROMPT_STOP_GRACE);
+    assert_eq!(run_to_end(turn.as_mut()), [Update::Stopped]);
+    assert!(execs(&codex).is_empty());
 }
 
 #[test]
@@ -1157,6 +1175,7 @@ fn a_tool_free_turn_keeps_its_text_off_the_command_line_and_defends_in_depth() {
         "features.view_image=false",
         "features.image_generation=false",
         "features.sleep_tool=false",
+        "features.goals=false",
         "features.apps=false",
         "features.plugins=false",
         "features.hooks=false",
@@ -1464,4 +1483,169 @@ fn cleanup_removes_only_the_codex_sessions_written_for_this_workspace() {
 
     // Removing what is already gone is harmless.
     (adapter.cleanup_sessions(&[thread]).work)().expect("nothing left to remove");
+}
+
+/// A home with one conversation of ours: its rollout, and its database.
+fn kept_conversation(codex: &FakeCodex) -> (Codex, String, PathBuf, PathBuf) {
+    let home = codex.dir.join("kept-codex-home");
+    let adapter = codex.adapter_with_env([
+        (OsString::from("CODEX_HOME"), home.clone().into_os_string()),
+        (
+            OsString::from("PATH"),
+            std::env::var_os("PATH").unwrap_or_default(),
+        ),
+    ]);
+    let thread = session_of(&run_to_end(adapter.send(ask("first")).as_mut())).unwrap();
+    let saved = home.join(format!(
+        "sessions/2026/12/22/rollout-2026-12-22T10-00-00-{thread}.jsonl"
+    ));
+    rollout(&saved, &thread, &workspace(codex));
+    let database = home.join(format!("{thread}.sqlite"));
+    std::fs::write(&database, "the prompt and the answer").unwrap();
+    (adapter, thread, saved, database)
+}
+
+#[test]
+fn forgetting_a_conversation_also_removes_it_from_codex_s_databases() {
+    let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+    let (adapter, thread, saved, database) = kept_conversation(&codex);
+    (adapter.cleanup_sessions(std::slice::from_ref(&thread)).work)().unwrap();
+    assert!(!saved.exists());
+    assert!(!database.exists(), "the text is still in Codex's database");
+
+    // Nothing is left to show the conversation was ours, so Codex isn't asked.
+    let ran = codex.invocations().len();
+    (adapter.cleanup_sessions(&[thread]).work)().unwrap();
+    assert_eq!(codex.invocations().len(), ran);
+}
+
+#[test]
+fn a_conversation_that_also_ran_elsewhere_is_not_handed_to_codex_to_delete() {
+    let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+    let (adapter, thread, saved, database) = kept_conversation(&codex);
+    let elsewhere = saved.with_file_name(format!("rollout-2026-12-22T11-00-00-{thread}.jsonl"));
+    rollout(&elsewhere, &thread, std::path::Path::new("/somewhere/else"));
+    (adapter.cleanup_sessions(&[thread]).work)().unwrap();
+    assert!(!saved.exists());
+    assert!(elsewhere.exists() && database.exists());
+}
+
+#[test]
+fn a_conversation_codex_fails_to_delete_is_reported_and_can_be_retried() {
+    let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+    let (_, thread, saved, database) = kept_conversation(&codex);
+    let adapter = codex
+        .adapter_with_env([(
+            OsString::from("CODEX_HOME"),
+            codex.dir.join("kept-codex-home").into_os_string(),
+        )])
+        .with_limits(Limits {
+            probe: Duration::from_secs(1),
+            ..TEST_LIMITS
+        });
+    for behavior in ["fails", "hangs"] {
+        codex.set("answers", "signed-in");
+        codex.also(&format!("delete={behavior}"));
+        let sessions = std::slice::from_ref(&thread);
+        assert!(
+            (adapter.cleanup_sessions(sessions).work)().is_err(),
+            "{behavior}"
+        );
+        assert!(saved.exists() && database.exists(), "{behavior}");
+    }
+    codex.set("answers", "signed-in");
+    (adapter.cleanup_sessions(&[thread]).work)().unwrap();
+    assert!(!saved.exists() && !database.exists());
+}
+
+#[test]
+fn a_codex_without_a_delete_command_still_has_its_rollouts_removed() {
+    let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+    let (adapter, thread, saved, _) = kept_conversation(&codex);
+    codex.also("delete=unsupported");
+    (adapter.cleanup_sessions(&[thread]).work)().unwrap();
+    assert!(!saved.exists());
+}
+
+#[test]
+fn codex_s_usage_upload_is_switched_off_only_when_asked() {
+    let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+    let setting = "-c analytics.enabled=false";
+    for (adapter, off) in [
+        (codex.adapter(), false),
+        (codex.adapter().without_usage_upload(false), false),
+        (codex.adapter().without_usage_upload(true), true),
+    ] {
+        for tools in [ToolPolicy::ProviderDefault, ToolPolicy::None] {
+            run_to_end(adapter.send(Turn { tools, ..ask("hi") }).as_mut());
+            let run = execs(&codex).pop().unwrap();
+            assert_eq!(run.contains(setting), off, "{run}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_conversation_that_cannot_be_looked_at_is_not_reported_as_forgotten() {
+    let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+    let (adapter, thread, saved, database) = kept_conversation(&codex);
+    let sessions = std::slice::from_ref(&thread);
+    let forget = || (adapter.cleanup_sessions(sessions).work)();
+
+    // The rollout itself, the directories above it, and all of them together.
+    let home = codex.dir.join("kept-codex-home");
+    for hidden in [saved.as_path(), saved.parent().unwrap(), &codex.dir] {
+        let (result, enforced) = support::without_access(hidden, forget);
+        if enforced {
+            assert!(
+                result.is_err(),
+                "{hidden:?} was taken for nothing to forget"
+            );
+            assert!(saved.exists() && database.exists(), "{hidden:?}");
+        } else {
+            // Root read it after all: put it back for the next round.
+            result.unwrap();
+            rollout(&saved, &thread, &workspace(&codex));
+            std::fs::write(&database, "the prompt and the answer").unwrap();
+        }
+    }
+
+    // Also as root: a home that can't be resolved is not a home that is gone.
+    let away = codex.dir.join("moved-home");
+    std::fs::rename(&home, &away).unwrap();
+    std::os::unix::fs::symlink(&home, &home).unwrap();
+    assert!(forget().is_err(), "an unresolvable home was taken for none");
+    std::fs::remove_file(&home).unwrap();
+    std::fs::rename(&away, &home).unwrap();
+
+    // With access back, the same request finishes the job.
+    forget().unwrap();
+    assert!(!saved.exists() && !database.exists());
+
+    // And a home that is really gone holds nothing.
+    std::fs::remove_dir_all(&home).unwrap();
+    forget().unwrap();
+}
+
+#[test]
+fn a_saved_session_that_does_not_say_whose_it_is_is_not_taken_for_someone_else_s() {
+    let codex = FakeCodex::install(FIXTURES, "answers", "signed-in");
+    let (adapter, thread, saved, database) = kept_conversation(&codex);
+    let whole = std::fs::read(&saved).unwrap();
+    for cut in [
+        "",
+        "{\"type\":\"session_me",
+        "{\"type\":\"response_item\"}\n",
+    ] {
+        std::fs::write(&saved, cut).unwrap();
+        let sessions = std::slice::from_ref(&thread);
+        assert!(
+            (adapter.cleanup_sessions(sessions).work)().is_err(),
+            "{cut}"
+        );
+        assert!(saved.exists() && database.exists(), "{cut}");
+    }
+    std::fs::write(&saved, whole).unwrap();
+    (adapter.cleanup_sessions(&[thread]).work)().unwrap();
+    assert!(!saved.exists() && !database.exists());
 }

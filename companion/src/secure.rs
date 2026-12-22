@@ -22,6 +22,12 @@
 //! `direction` is `browser` for frames the browser sends and `helper` for frames
 //! the helper sends. Nonces are 16 random bytes in lowercase hex. The plaintext
 //! of a hello is `{"type":"hello","nonce":"<hex>","echo":null|"<hex>"}`.
+//!
+//! AES-GCM does not hide how long a message is, and the length of each piece of
+//! streamed text says a lot about the text. So the plaintext is padded with
+//! spaces, which JSON allows after a value, to a multiple of [`PADDING`] bytes.
+//! A receiver needs to do nothing about them. This blurs lengths; it does not
+//! hide when frames are sent, or roughly how long a whole answer is.
 //! `tests/vectors/web-protocol-v2.json` fixes these bytes for other
 //! implementations to check against.
 use std::io;
@@ -36,6 +42,9 @@ use serde_json::{Value, json};
 use crate::wire;
 
 pub const WEB_PROTOCOL: u32 = 2;
+/// Plaintexts are padded to a multiple of this, unless that would make one
+/// longer than a receiver takes.
+const PADDING: usize = 256;
 const MAX_SEQUENCE: u64 = 9_007_199_254_740_991;
 
 fn error(message: &str) -> io::Error {
@@ -103,7 +112,15 @@ fn seal_with_iv(
 fn seal(key: &Aes256Gcm, aad: &[u8], sequence: u64, value: &Value) -> io::Result<Value> {
     let mut iv = [0_u8; 12];
     getrandom::fill(&mut iv).map_err(|_| error("randomness unavailable"))?;
-    seal_with_iv(key, iv, aad, sequence, &serde_json::to_vec(value)?)
+    seal_with_iv(key, iv, aad, sequence, &padded(serde_json::to_vec(value)?))
+}
+
+fn padded(mut plaintext: Vec<u8>) -> Vec<u8> {
+    let length = plaintext.len().next_multiple_of(PADDING);
+    if length <= wire::MAX_FRAME {
+        plaintext.resize(length, b' ');
+    }
+    plaintext
 }
 
 fn open(key: &Aes256Gcm, aad: &[u8], envelope: &Value) -> io::Result<Value> {
@@ -257,6 +274,31 @@ mod tests {
         ] {
             assert!(open_frame(&key(), "browser", &changed, &frame).is_err());
         }
+    }
+
+    #[test]
+    fn a_frame_s_size_does_not_tell_how_long_a_piece_of_text_is() {
+        let size = |text: &str| {
+            let value = json!({"id":"r1","event":{"type":"delta","text":text}});
+            let frame = seal_frame(&key(), "helper", &epoch(), 1, &value).unwrap();
+            assert_eq!(
+                open_frame(&key(), "helper", &epoch(), &frame).unwrap(),
+                value
+            );
+            frame["body"].as_str().unwrap().len()
+        };
+        let sizes: std::collections::BTreeSet<_> = ["", "a", " wire", " passphrase", "é✓😀"]
+            .into_iter()
+            .map(size)
+            .collect();
+        assert_eq!(sizes.len(), 1, "{sizes:?}");
+        assert!(size(&"x".repeat(1000)) > size("a"));
+
+        // The longest message a receiver takes still fits.
+        let longest = padded(vec![b'1'; wire::MAX_FRAME]);
+        assert_eq!(longest.len(), wire::MAX_FRAME);
+        assert_eq!(padded(vec![b'1'; 256]).len(), 256);
+        assert_eq!(padded(vec![b'1'; 257]).len(), 512);
     }
 
     #[test]

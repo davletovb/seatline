@@ -38,6 +38,29 @@ impl Grant {
     }
 }
 
+/// What `old` allowed and `new`, which replaces it, does not.
+pub fn dropped(old: &Grant, new: &Grant) -> Vec<String> {
+    let gone = |old: &[String], new: &[String]| -> Vec<String> {
+        let kept = |entry: &&String| !new.contains(entry);
+        old.iter().filter(kept).cloned().collect()
+    };
+    let mut dropped = gone(&old.providers, &new.providers);
+    dropped.extend(gone(&old.extension_origins, &new.extension_origins));
+    dropped.extend(gone(&old.web_origins, &new.web_origins));
+    let relays = gone(&old.web_relays, &new.web_relays);
+    dropped.extend(relays.iter().map(|relay| format!("--relay={relay}")));
+    if old.allow_provider_default && !new.allow_provider_default {
+        dropped.push("--allow-provider-default".to_owned());
+    }
+    if let (Some(title), None) = (&old.cache_title, &new.cache_title) {
+        dropped.push(format!("--cache-title={title}"));
+    }
+    if old.native_adapter.is_some() && new.native_adapter.is_none() {
+        dropped.push("its native adapter (`register-native`)".to_owned());
+    }
+    dropped
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeAdapter {

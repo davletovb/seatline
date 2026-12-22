@@ -377,6 +377,27 @@ fn one_application_runs_two_providers_together_unless_the_owner_raises_the_ceili
 }
 
 #[test]
+fn codex_s_usage_upload_is_skipped_through_the_broker_unless_the_owner_wants_it() {
+    let mut world = World::new("answers");
+    let skipped = |world: &World| {
+        let updates = drain(world.client().send("codex", &ask("hi")).as_mut());
+        assert_eq!(updates.last(), Some(&Update::Completed), "{updates:?}");
+        let invocations = world.fake.invocations();
+        let run = invocations.iter().rfind(|line| line.starts_with("exec "));
+        run.unwrap().contains("-c analytics.enabled=false")
+    };
+    assert!(skipped(&world), "no file: skipped");
+    world.kill_broker();
+    std::fs::write(
+        world.root.join("scheduling.json"),
+        r#"{"codex_skip_usage_upload": false}"#,
+    )
+    .unwrap();
+    world.start_broker();
+    assert!(!skipped(&world), "the owner asked for the upload");
+}
+
+#[test]
 fn an_owners_raised_ceilings_reach_the_broker_and_let_one_application_run_that_many_together() {
     let mut world = World::new("goes-quiet");
     // The file is read when the broker starts.

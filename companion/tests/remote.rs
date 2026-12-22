@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use interprocess::local_socket::{ListenerOptions, tokio::prelude::*};
 use seatline_companion::client::RemoteProvider;
+use seatline_companion::identity::Identity;
 use seatline_companion::remote::{Limits, RemoteClient};
 use seatline_companion::{client, config, wire};
 use seatline_core::discovery::SearchPath;
@@ -202,13 +203,15 @@ async fn serve(
         .name(client::socket_name(&shared.0).unwrap())
         .create_tokio()
         .unwrap();
+    // A client on Windows asks for proof that it reached this user's broker.
+    let identity = Arc::new(Identity::publish(&shared.0).unwrap());
     let _ = listening.send(());
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let Ok(stream) = accepted else { continue };
-                let (shared, handler) = (shared.clone(), handler.clone());
-                tokio::spawn(async move { let _ = connection(stream, shared, handler).await; });
+                let (shared, handler, identity) = (shared.clone(), handler.clone(), identity.clone());
+                tokio::spawn(async move { let _ = connection(stream, shared, handler, &identity).await; });
             }
             _ = &mut stop => return,
         }
@@ -219,8 +222,13 @@ async fn connection(
     mut stream: interprocess::local_socket::tokio::Stream,
     (root, seen, connections, closed, open, busy, delay): Shared,
     handler: Handler,
+    identity: &Identity,
 ) -> std::io::Result<()> {
-    let auth = wire::read_frame(&mut stream).await?;
+    let mut auth = wire::read_frame(&mut stream).await?;
+    if let Some(proof) = identity.answer(&auth) {
+        wire::write_frame(&mut stream, &proof).await?;
+        auth = wire::read_frame(&mut stream).await?;
+    }
     let app = auth["app"].as_str().unwrap_or("").to_owned();
     let token = auth["token"].as_str().unwrap_or("").to_owned();
     let granted = config::load_grant(&root, &app)?;

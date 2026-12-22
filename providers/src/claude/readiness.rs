@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::PathBuf;
 
-// The mixed state file may exceed the credential-file limit. Stream past
-// unrelated fields without retaining them, but keep total work bounded.
+// The mixed state file may exceed the credential-file limit. Skip unrelated
+// fields without building them, and keep total work bounded.
 const STATE_BYTES: u64 = 16 * 1024 * 1024;
 const ACCOUNT_BYTES: usize = 1024 * 1024;
 
@@ -62,11 +62,14 @@ impl AccountFile {
             if file.metadata().ok()?.len() > STATE_BYTES {
                 return None;
             }
-            let mut reader = BufReader::new(file.take(STATE_BYTES + 1));
-            let account: AccountConfig = serde_json::from_reader(&mut reader).ok()?;
-            if reader.get_ref().limit() == 0 {
+            // Read whole: parsing from memory takes less than half as long as from
+            // a reader, and every application waits while the hub does this.
+            let mut state = Vec::new();
+            file.take(STATE_BYTES + 1).read_to_end(&mut state).ok()?;
+            if state.len() as u64 > STATE_BYTES {
                 return None;
             }
+            let account: AccountConfig = serde_json::from_slice(&state).ok()?;
             let bytes = serde_json::to_vec(&account).ok()?;
             if bytes.len() > ACCOUNT_BYTES || FileStamp::read(&path).ok()? != stamp {
                 return None;

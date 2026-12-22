@@ -11,3 +11,9 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# What users install: a little over half the size it would be, and no slower.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

@@ -12,6 +12,10 @@
 //! exit status decides authentication. A bounded output prefix is examined
 //! for billing-mode classification and is never logged or forwarded.
 //!
+//! A turn that must not use tools first asks `codex mcp list` which tool
+//! servers this Codex would start, whichever configuration they come from, and
+//! switches each off by name. If that can't be done, the turn doesn't run.
+//!
 //! Codex runs in a workspace nobody but its user can change ([`workspace`]),
 //! with a minimal environment (SEC-02): the variables every provider gets
 //! ([`environment::INHERITED`]), Codex's own settings, and a `PATH` that
@@ -121,8 +125,8 @@ const NOT_SIGNED_IN: ErrorBody = ErrorBody {
     retryable: false,
 };
 
-/// A tool-free turn was asked for, but the user's own Codex configuration
-/// exposes tools the adapter can't switch off.
+/// A tool-free turn was asked for, but the tool servers Codex would start
+/// can't be listed, or one of them can't be switched off.
 const TOOL_ISOLATION_UNAVAILABLE: ErrorBody = ErrorBody {
     code: ErrorCode::InvalidRequest,
     reason: "TOOL_ISOLATION_UNAVAILABLE",
@@ -262,6 +266,7 @@ pub struct Codex {
     launch: Rc<Launch>,
     limits: Limits,
     version_support: Rc<VersionSupport>,
+    skip_usage_upload: bool,
 }
 
 impl Codex {
@@ -284,6 +289,7 @@ impl Codex {
             launch: Rc::new(Launch::new(work_dir, std::env::vars_os().collect())),
             limits: LIMITS,
             version_support: Rc::new(VersionSupport::new()),
+            skip_usage_upload: false,
         }
     }
 
@@ -301,6 +307,16 @@ impl Codex {
         self
     }
 
+    /// Starts Codex with its own usage analytics off (`analytics.enabled=false`),
+    /// which it otherwise uploads after the answer and before it exits, holding
+    /// up the end of the turn. Off unless asked for, which the broker does
+    /// unless its owner says otherwise.
+    #[must_use]
+    pub fn without_usage_upload(mut self, enabled: bool) -> Self {
+        self.skip_usage_upload = enabled;
+        self
+    }
+
     /// Replaces the default time limits.
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -311,20 +327,6 @@ impl Codex {
     fn executable(&self) -> Option<PathBuf> {
         self.search.find(EXECUTABLE)
     }
-
-    /// Refuses a turn that needs tools switched off while the user's own
-    /// configuration exposes some Codex can't switch off. A turn that leaves
-    /// the provider's own configuration in charge runs whatever it says.
-    fn check_tools(&self, tools: ToolPolicy) -> Result<(), ErrorBody> {
-        if tools != ToolPolicy::ProviderDefault && !context_configuration_is_safe(&self.launch) {
-            return Err(if tools == ToolPolicy::NativeWebSearch {
-                SEARCH_TOOLS_ENABLED
-            } else {
-                TOOL_ISOLATION_UNAVAILABLE
-            });
-        }
-        Ok(())
-    }
 }
 
 impl Provider for Codex {
@@ -332,26 +334,8 @@ impl Provider for Codex {
         self.launch.workspace().ok()?;
         let mut files = Vec::new();
         if let Some(home) = codex_home(&self.launch) {
-            files.extend([
-                home.join("auth.json"),
-                home.join("config.toml"),
-                home.clone(),
-            ]);
-            if home.exists() {
-                for (count, entry) in std::fs::read_dir(home).ok()?.enumerate() {
-                    if count >= 256 {
-                        return None;
-                    }
-                    let entry = entry.ok()?;
-                    if entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|n| n.ends_with(".config.toml"))
-                    {
-                        files.push(entry.path());
-                    }
-                }
-            }
+            files = config_files(&home)?;
+            files.extend([home.join("auth.json"), home]);
         }
         files.sort();
         files.dedup();
@@ -374,13 +358,15 @@ impl Provider for Codex {
         self.version_support.forget();
     }
 
+    /// Keeps the version, which holds for as long as the executable's
+    /// [`FileStamp`] does: asking again would start Codex once more before the
+    /// next restricted turn.
+    fn refresh_readiness(&self) {
+        self.search.invalidate();
+    }
+
     fn capabilities(&self) -> Capabilities {
-        let mut capabilities = CAPABILITIES;
-        if !context_configuration_is_safe(&self.launch) {
-            capabilities.web_search = Capability::Unsupported;
-            capabilities.tool_isolation = Capability::Unsupported;
-        }
-        capabilities
+        CAPABILITIES
     }
 
     fn timeouts(&self) -> Timeouts {
@@ -421,31 +407,58 @@ impl Provider for Codex {
 
     fn cleanup_sessions(&self, sessions: &[String]) -> Cleanup {
         let home = codex_home(&self.launch);
-        let workspace = self.launch.work_dir.clone();
+        let launch = Launch::clone(&self.launch);
+        let executable = self.executable();
+        let limit = self.limits.probe;
         let sessions = sessions.to_vec();
         Cleanup::new(
             move || {
                 let Some(home) = home else {
                     return Ok(());
                 };
-                for session in &sessions {
-                    forget_rollouts(&home, &workspace, session)?;
+                // Only a directory that is certainly not there holds nothing:
+                // one that can't be looked at may still hold everything.
+                if !home.try_exists()? {
+                    return Ok(());
                 }
-                Ok(())
+                // One that fails doesn't keep the others; the failure is
+                // still reported, so the application's retry covers it.
+                let mut result = Ok(());
+                for session in &sessions {
+                    let forgotten =
+                        forget_thread(&launch, executable.as_deref(), limit, &home, session);
+                    result = result.and(forgotten);
+                }
+                result
             },
             || {},
         )
     }
 
+    fn send_approved(
+        &self,
+        request: TurnRequest,
+        evidence: crate::readiness::Evidence,
+    ) -> Box<dyn Exchange> {
+        self.send_checked(request, Some(evidence))
+    }
+
     fn send(&self, request: TurnRequest) -> Box<dyn Exchange> {
+        self.send_checked(request, None)
+    }
+}
+
+impl Codex {
+    fn send_checked(
+        &self,
+        request: TurnRequest,
+        evidence: Option<crate::readiness::Evidence>,
+    ) -> Box<dyn Exchange> {
         let Some(executable) = self.executable() else {
             return Box::new(Scripted::failed(NOT_INSTALLED));
         };
         if request.validate().is_err() {
             return Box::new(Scripted::failed(crate::INVALID_TURN));
-        }
-        if let Err(error) = self.check_tools(request.tools) {
-            return Box::new(Scripted::failed(error));
         }
 
         let restrict_tools = request.tools != ToolPolicy::ProviderDefault;
@@ -465,6 +478,11 @@ impl Provider for Codex {
             version_support: Rc::clone(&self.version_support),
             disable_agents: restrict_tools,
             ignore_rules: false,
+            servers: Vec::new(),
+            listed_from: None,
+            server_rechecks: 0,
+            evidence,
+            skip_usage_upload: self.skip_usage_upload,
             version_rechecks: 0,
             context_turn: request.tools == ToolPolicy::None,
             native_search: request.tools == ToolPolicy::NativeWebSearch,
@@ -503,49 +521,34 @@ impl Provider for Codex {
     }
 }
 
+/// The configuration files in Codex's directory, there or not. `None` if they
+/// can't be listed.
+fn config_files(home: &Path) -> Option<Vec<PathBuf>> {
+    let mut files = vec![home.join("config.toml")];
+    if home.exists() {
+        for (count, entry) in std::fs::read_dir(home).ok()?.enumerate() {
+            if count >= 256 {
+                return None;
+            }
+            let entry = entry.ok()?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".config.toml"))
+            {
+                files.push(entry.path());
+            }
+        }
+    }
+    files.sort();
+    Some(files)
+}
+
 /// Codex's own directory: `CODEX_HOME`, or `.codex` in the user's home.
 fn codex_home(launch: &Launch) -> Option<PathBuf> {
     environment::lookup(&launch.inherited, "CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| environment::home_dir(&launch.inherited).map(|home| home.join(".codex")))
-}
-
-fn context_configuration_is_safe(launch: &Launch) -> bool {
-    let home = codex_home(launch);
-    let Some(home) = home else {
-        return true;
-    };
-
-    // Plugin caches/install directories and hook files are safe to leave in
-    // place because context turns explicitly disable those Codex features at
-    // invocation time. User-configured MCP servers are different: Codex
-    // exposes them independently of the plugin/apps feature gates, so fail
-    // closed until the adapter can disable each effective server deterministically.
-    let mut configs = vec![home.join("config.toml")];
-    if home.exists() {
-        let Ok(entries) = std::fs::read_dir(&home) else {
-            return false;
-        };
-        configs.extend(
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(OsStr::to_str)
-                        .is_some_and(|name| name.ends_with(".config.toml"))
-                }),
-        );
-    }
-    configs.into_iter().all(|path| {
-        if !path.exists() {
-            return true;
-        }
-        let Ok(config) = std::fs::read_to_string(path) else {
-            return false;
-        };
-        !config.to_ascii_lowercase().contains("mcp_servers")
-    })
 }
 
 fn status_update(
@@ -588,13 +591,101 @@ fn after(duration: Duration) -> Instant {
     now.checked_add(duration).unwrap_or(now)
 }
 
-/// Removes Codex's saved sessions of `thread` that Codex wrote for this application:
+/// Removes what Codex keeps of `thread`, if Codex ran it for this application.
+///
+/// The conversation is in two places: `rollout-…-<thread>.jsonl` files, and
+/// Codex's own databases, which hold the whole prompt and answer. Only Codex
+/// can remove the second, with `codex delete`, so that runs first and a failure
+/// leaves the rollouts as they are, for a retry to find. A Codex that isn't
+/// installed any more, or is too old to have the command, leaves only the
+/// rollouts to remove.
+fn forget_thread(
+    launch: &Launch,
+    executable: Option<&Path>,
+    limit: Duration,
+    home: &Path,
+    thread: &str,
+) -> io::Result<()> {
+    // The ID becomes an argument.
+    if !output::is_thread_id(thread) {
+        return Ok(());
+    }
+    let (ours, foreign) = rollouts(home, &launch.work_dir, thread)?;
+    // Without a rollout nothing shows the conversation was this application's,
+    // and a deletion can't be undone.
+    if ours.is_empty() {
+        return Ok(());
+    }
+    // `codex delete` goes by ID alone, so it is not used on an ID that something
+    // other than this application also ran.
+    if let (Some(executable), true) = (executable, foreign == 0) {
+        match delete_thread(launch, executable, limit, thread)? {
+            Deletion::Done | Deletion::Unsupported => {}
+            Deletion::Failed => {
+                return Err(io::Error::other("Codex did not delete the conversation"));
+            }
+        }
+    }
+    for path in ours {
+        forget::remove(&path)?;
+    }
+    Ok(())
+}
+
+enum Deletion {
+    Done,
+    /// This Codex has no `delete` command.
+    Unsupported,
+    Failed,
+}
+
+/// `codex delete --force <thread>`: exit status 0 means deleted, 2 that the
+/// command line wasn't understood.
+fn delete_thread(
+    launch: &Launch,
+    executable: &Path,
+    limit: Duration,
+    thread: &str,
+) -> io::Result<Deletion> {
+    let workspace = launch.workspace()?;
+    let args = [
+        "-c",
+        "features.daemon_auto_start=false",
+        "delete",
+        "--force",
+        thread,
+    ];
+    let mut process = Process::spawn(&launch.command(&workspace, executable, args))?;
+    process.close_stdin();
+    let give_up = after(limit);
+    loop {
+        match process.next_event(give_up) {
+            Some(Event::Exited(exit)) => {
+                return Ok(match exit.status.and_then(|status| status.code()) {
+                    Some(0) => Deletion::Done,
+                    Some(2) => Deletion::Unsupported,
+                    _ => Deletion::Failed,
+                });
+            }
+            // Never read: it can name the user's files.
+            Some(Event::Stdout(_) | Event::Stderr(_)) if Instant::now() < give_up => {}
+            _ => {
+                process.kill();
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+    }
+}
+
+/// Codex's saved sessions of `thread`:
 /// `sessions/YYYY/MM/DD/rollout-…-<thread>.jsonl` and
-/// `archived_sessions/rollout-…-<thread>.jsonl` files whose `session_meta`
-/// names the thread and records the application's workspace as where it ran. Codex's
-/// own state database is left alone.
-fn forget_rollouts(home: &Path, workspace: &Path, thread: &str) -> io::Result<()> {
+/// `archived_sessions/rollout-…-<thread>.jsonl`. Returns those whose
+/// `session_meta` names the thread and records the application's workspace as
+/// where it ran, and how many others there are. One whose owner can't be told is
+/// an error: it may be the application's.
+fn rollouts(home: &Path, workspace: &Path, thread: &str) -> io::Result<(Vec<PathBuf>, usize)> {
     let suffix = format!("-{thread}.jsonl");
+    let (mut ours, mut foreign) = (Vec::new(), 0);
     // Each directory with how many levels of directories may lie below it.
     let mut pending = vec![
         (home.join("sessions"), 3),
@@ -618,32 +709,89 @@ fn forget_rollouts(home: &Path, workspace: &Path, thread: &str) -> io::Result<()
                     .file_name()
                     .to_str()
                     .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&suffix))
-                && rollout_written_for_workspace(&path, thread, workspace)
             {
-                forget::remove(&path)?;
+                if rollout_written_for_workspace(&path, thread, workspace)? {
+                    ours.push(path);
+                } else {
+                    foreign += 1;
+                }
             }
         }
     }
-    Ok(())
+    Ok((ours, foreign))
 }
 
-fn rollout_written_for_workspace(path: &Path, thread: &str, workspace: &Path) -> bool {
-    forget::head_lines(path).is_some_and(|lines| {
-        lines
-            .iter()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|record| {
-                record.get("type").and_then(serde_json::Value::as_str) == Some("session_meta")
-            })
-            .and_then(|record| record.get("payload").cloned())
-            .is_some_and(|meta| {
-                meta.get("id").and_then(serde_json::Value::as_str) == Some(thread)
-                    && meta
-                        .get("cwd")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|cwd| forget::same_directory(cwd, workspace))
-            })
-    })
+fn rollout_written_for_workspace(path: &Path, thread: &str, workspace: &Path) -> io::Result<bool> {
+    let Some(lines) = forget::head_lines(path)? else {
+        return Ok(false);
+    };
+    let meta = lines
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| {
+            record.get("type").and_then(serde_json::Value::as_str) == Some("session_meta")
+        })
+        .and_then(|record| record.get("payload").cloned())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a saved session does not say whose it is",
+            )
+        })?;
+    Ok(
+        meta.get("id").and_then(serde_json::Value::as_str) == Some(thread)
+            && meta
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|cwd| forget::same_directory(cwd, workspace)),
+    )
+}
+
+/// The settings that leave a restricted turn without Codex's own tools.
+///
+/// Page text is attacker-controlled. A context turn is deliberately
+/// answer-only: no local shell/image/sleep tools, goals, apps/plugins/hooks,
+/// web search, orchestrator MCP, code-mode host, or subagents. Configured MCP
+/// servers have no such gate: each is switched off by name
+/// ([`Turn::list_servers`]).
+fn isolation_settings(disable_agents: bool, context_turn: bool) -> Vec<OsString> {
+    let mut settings = vec![
+        "features.shell_tool=false",
+        "features.view_image=false",
+        "features.image_generation=false",
+        "features.sleep_tool=false",
+        // A goal makes Codex go on by itself after the answer, one model
+        // request after another, and stays in the conversation.
+        "features.goals=false",
+        "features.apps=false",
+        "features.plugins=false",
+        "features.hooks=false",
+        "features.multi_agent=false",
+        "features.multi_agent_v2=false",
+        "features.standalone_web_search=false",
+        "features.daemon_auto_start=false",
+        "features.skill_search=false",
+        "features.code_mode_host=false",
+        "orchestrator.mcp.enabled=false",
+    ];
+    if disable_agents {
+        // Codex 0.149+ / 0.171+: `[features].multi_agent` is deprecated and
+        // `[agents].enabled = false` is required so model metadata cannot
+        // re-enable subagents.
+        settings.push("agents.enabled=false");
+    }
+    if context_turn {
+        // Older Codex builds also honor these gates. Keep them for
+        // attacker-controlled page-context turns as defense in depth.
+        settings.extend([
+            "features.web_search_request=false",
+            "features.web_search_cached=false",
+        ]);
+    }
+    settings
+        .into_iter()
+        .flat_map(|setting| ["-c".into(), setting.into()])
+        .collect()
 }
 
 /// The `codex exec` command line for one turn. The question itself goes on
@@ -702,45 +850,7 @@ fn exec_args_for_session(
             // pre-approved shell rules never apply on tool-restricted turns.
             args.push("--ignore-rules".into());
         }
-        // Page text is attacker-controlled. A context turn is deliberately
-        // answer-only: no local shell/image/sleep tools, apps/plugins/hooks,
-        // web search, orchestrator MCP, code-mode host, or subagents.
-        // User-configured MCP servers are refused before this point because
-        // they are not all controlled by those feature gates.
-        for setting in [
-            "features.shell_tool=false",
-            "features.view_image=false",
-            "features.image_generation=false",
-            "features.sleep_tool=false",
-            "features.apps=false",
-            "features.plugins=false",
-            "features.hooks=false",
-            "features.multi_agent=false",
-            "features.multi_agent_v2=false",
-            "features.standalone_web_search=false",
-            "features.daemon_auto_start=false",
-            "features.skill_search=false",
-            "features.code_mode_host=false",
-            "orchestrator.mcp.enabled=false",
-        ] {
-            args.extend(["-c".into(), setting.into()]);
-        }
-        if disable_agents {
-            // Codex 0.149+ / 0.171+: `[features].multi_agent` is deprecated and
-            // `[agents].enabled = false` is required so model metadata cannot
-            // re-enable subagents.
-            args.extend(["-c".into(), "agents.enabled=false".into()]);
-        }
-        if context_turn {
-            // Older Codex builds also honor these gates. Keep them for
-            // attacker-controlled page-context turns as defense in depth.
-            for setting in [
-                "features.web_search_request=false",
-                "features.web_search_cached=false",
-            ] {
-                args.extend(["-c".into(), setting.into()]);
-            }
-        }
+        args.extend(isolation_settings(disable_agents, context_turn));
     }
     // Search is explicit. Plain and context turns never inherit
     // Codex's cached-search default.
@@ -840,6 +950,9 @@ impl Exchange for StatusCheck {
 
 const STATUS_OUTPUT_BYTES: usize = 4096;
 
+/// Longest `codex mcp list --json` output accepted.
+const SERVER_LIST_BYTES: usize = 1024 * 1024;
+
 fn classify_sign_in(
     authentication: Authentication,
     output: &[u8],
@@ -872,8 +985,8 @@ fn classify_sign_in(
     )
 }
 
-/// One `conversation.send`: optional sign-in probe, optional version check for
-/// restricted turns, then the `codex exec` turn.
+/// One `conversation.send`: optional sign-in probe; for a restricted turn, the
+/// version check and the list of tool servers; then the `codex exec` turn.
 struct Turn {
     stage: Stage,
     executable: PathBuf,
@@ -892,6 +1005,14 @@ struct Turn {
     disable_agents: bool,
     /// Whether `codex exec` will pass `--ignore-rules` (`0.122+`).
     ignore_rules: bool,
+    /// The tool servers Codex would start, each switched off for this turn.
+    servers: Vec<String>,
+    /// The configuration `servers` was listed from.
+    listed_from: Option<crate::readiness::Key>,
+    server_rechecks: u8,
+    /// What a readiness check approved this turn on.
+    evidence: Option<crate::readiness::Evidence>,
+    skip_usage_upload: bool,
     /// Bounds re-checking `--version` if the executable is replaced mid-probe.
     version_rechecks: u8,
     /// Whether untrusted browser context is attached to this turn.
@@ -940,6 +1061,11 @@ enum Stage {
         give_up: Instant,
         output: Vec<u8>,
     },
+    ListingServers {
+        process: Process,
+        give_up: Instant,
+        output: Vec<u8>,
+    },
     Running(LineStream),
     /// Finished: any process has been dropped, which reaps it.
     Done,
@@ -949,6 +1075,36 @@ impl Turn {
     fn apply_version_caps(&mut self, caps: output::VersionCapabilities) {
         self.disable_agents = caps.agents_enabled;
         self.ignore_rules = caps.ignore_rules;
+    }
+
+    /// The configuration Codex would list its tool servers from now. `None` if
+    /// it can't be fingerprinted, which can't show a change either.
+    fn server_configuration(&self) -> Option<crate::readiness::Key> {
+        let mut files = match codex_home(&self.launch) {
+            Some(home) => config_files(&home)?,
+            None => Vec::new(),
+        };
+        if cfg!(unix) {
+            files.extend(
+                ["config.toml", "managed_config.toml"]
+                    .map(|name| Path::new("/etc/codex").join(name)),
+            );
+        }
+        crate::readiness::Key::of_files(files, CAPABILITIES)
+    }
+
+    /// Codex named its tool servers. If its configuration changed while it did,
+    /// the list may be short of one, so it is asked again, once.
+    fn servers_listed(&mut self, servers: Vec<String>) {
+        if self.server_configuration() != self.listed_from {
+            if self.server_rechecks > 0 {
+                return self.end(Update::Failed(self.tools_unsafe()));
+            }
+            self.server_rechecks += 1;
+            return self.list_servers();
+        }
+        self.servers = servers;
+        self.start();
     }
 
     /// Checks cached or live `codex --version` for restricted turns so
@@ -967,7 +1123,7 @@ impl Turn {
             .cached(&self.executable, stamp.as_ref())
         {
             self.apply_version_caps(caps);
-            return self.start();
+            return self.list_servers();
         }
         let Ok(workspace) = self.launch.workspace() else {
             return self.end(Update::Failed(NO_WORKSPACE));
@@ -993,6 +1149,42 @@ impl Turn {
         }
     }
 
+    /// Asks Codex which tool servers it would start, with the settings the turn
+    /// itself gets, so that [`Turn::start`] can switch each one off. Servers
+    /// come from the user's configuration, the machine's (`/etc/codex`) and an
+    /// organization's; only Codex knows them all. Asked before every restricted
+    /// turn: nothing short of asking shows that none was added.
+    fn list_servers(&mut self) {
+        let Ok(workspace) = self.launch.workspace() else {
+            return self.end(Update::Failed(NO_WORKSPACE));
+        };
+        let mut args = isolation_settings(self.disable_agents, self.context_turn);
+        args.extend(["mcp", "list", "--json"].map(OsString::from));
+        self.listed_from = self.server_configuration();
+        match Process::spawn(&self.launch.command(&workspace, &self.executable, args)) {
+            Ok(mut process) => {
+                process.close_stdin();
+                self.stage = Stage::ListingServers {
+                    process,
+                    give_up: after(self.probe_limit),
+                    output: Vec::new(),
+                };
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.end(Update::Failed(NOT_INSTALLED))
+            }
+            Err(_) => self.end(Update::Failed(START_FAILED)),
+        }
+    }
+
+    fn tools_unsafe(&self) -> ErrorBody {
+        if self.native_search {
+            SEARCH_TOOLS_ENABLED
+        } else {
+            TOOL_ISOLATION_UNAVAILABLE
+        }
+    }
+
     /// Starts `codex exec` and hands it the question.
     fn start(&mut self) {
         self.probe_over();
@@ -1010,6 +1202,13 @@ impl Turn {
             self.resume.as_deref(),
             self.model.as_deref(),
         );
+        if self.skip_usage_upload {
+            args.splice(1..1, ["-c".into(), "analytics.enabled=false".into()]);
+        }
+        for server in &self.servers {
+            let setting = format!("mcp_servers.{server}.enabled=false");
+            args.splice(1..1, ["-c".into(), setting.into()]);
+        }
         if let Some(effort) = self.reasoning_effort {
             // Static enum values go directly to argv, never through a shell.
             // This override belongs to this invocation, not the user's config.
@@ -1042,6 +1241,15 @@ impl Turn {
                     OsString::from(format!("features.ultrafast_mode={ultrafast}")),
                 ],
             );
+        }
+        // Other launches may have come first (its version, its tool servers), and
+        // the account or its configuration may have changed meanwhile.
+        if self
+            .evidence
+            .take()
+            .is_some_and(|evidence| !evidence.holds())
+        {
+            return self.end(Update::Failed(crate::readiness::CHANGED));
         }
         match Process::spawn(&self.launch.command(&workspace, &self.executable, args)) {
             Ok(mut process) => {
@@ -1275,7 +1483,7 @@ impl Exchange for Turn {
                     process.kill();
                     // Fail closed on timeout without caching.
                     self.apply_version_caps(output::VersionCapabilities::FAIL_CLOSED_UNKNOWN);
-                    self.start();
+                    self.list_servers();
                 }
                 Stage::CheckingVersion {
                     process,
@@ -1301,7 +1509,7 @@ impl Exchange for Turn {
                                 self.apply_version_caps(
                                     output::VersionCapabilities::FAIL_CLOSED_UNKNOWN,
                                 );
-                                self.start();
+                                self.list_servers();
                             }
                         } else if let Some(caps) = parsed {
                             if let Some(launch_stamp) = launch_stamp {
@@ -1309,18 +1517,49 @@ impl Exchange for Turn {
                                     .remember(&self.executable, launch_stamp, caps);
                             }
                             self.apply_version_caps(caps);
-                            self.start();
+                            self.list_servers();
                         } else {
                             // Fail closed when `--version` fails or is
                             // unparseable, without caching the failure.
                             self.apply_version_caps(
                                 output::VersionCapabilities::FAIL_CLOSED_UNKNOWN,
                             );
-                            self.start();
+                            self.list_servers();
                         }
                     }
                     Some(Event::Stdout(bytes)) => {
                         crate::keep_bounded_output(output, &bytes, STATUS_OUTPUT_BYTES);
+                    }
+                    Some(Event::Stderr(_)) => {}
+                    None if Instant::now() >= *give_up => {}
+                    None => return None,
+                },
+                Stage::ListingServers {
+                    process, give_up, ..
+                } if Instant::now() >= *give_up => {
+                    process.kill();
+                    self.end(Update::Failed(self.tools_unsafe()));
+                }
+                Stage::ListingServers {
+                    process,
+                    give_up,
+                    output,
+                } => match process.next_event(deadline.min(*give_up)) {
+                    Some(Event::Exited(exit)) => {
+                        let listed = exit
+                            .status
+                            .is_some_and(|status| status.success())
+                            .then(|| output::parse_servers(output))
+                            .flatten();
+                        if let Some(servers) = listed {
+                            self.servers_listed(servers);
+                        } else {
+                            self.end(Update::Failed(self.tools_unsafe()));
+                        }
+                    }
+                    Some(Event::Stdout(bytes)) => {
+                        // A list cut short doesn't parse, so it is refused.
+                        crate::keep_bounded_output(output, &bytes, SERVER_LIST_BYTES);
                     }
                     Some(Event::Stderr(_)) => {}
                     None if Instant::now() >= *give_up => {}
@@ -1390,7 +1629,9 @@ impl Exchange for Turn {
         match &mut self.stage {
             Stage::Running(stream) => stream.cancel(grace),
             // Probes are harmless to kill, and nothing has started.
-            Stage::Probing { .. } | Stage::CheckingVersion { .. } => self.end(Update::Stopped),
+            Stage::Probing { .. }
+            | Stage::CheckingVersion { .. }
+            | Stage::ListingServers { .. } => self.end(Update::Stopped),
             Stage::Done if finished => self.queue.push_back(Update::Stopped),
             Stage::Done => {}
         }

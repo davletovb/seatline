@@ -36,6 +36,9 @@ fn link_timing() -> web::Timing {
         ping_every: Duration::from_secs(15),
         dead_after: Duration::from_secs(40),
         backoff_max: Duration::from_secs(15),
+        // Losing a stored link costs its browser a new one, so wait out
+        // anything short of a day.
+        refused_for: Duration::from_secs(24 * 60 * 60),
         ..web::Timing::default()
     }
 }
@@ -104,6 +107,63 @@ fn save(root: &Path, grant: &config::Grant, links: Vec<Link>) -> io::Result<()> 
     )
 }
 
+/// The lock on every app's stored links, waiting while another process has it.
+fn lock(root: &Path) -> io::Result<std::fs::File> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match config::lock(root, "links.lock") {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && waited < LOCK_WAIT => {
+                std::thread::sleep(Duration::from_millis(20));
+                waited += Duration::from_millis(20);
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// Makes `grant` its app's grant, and removes the links made under the one it
+/// replaces, with their keys. Returns that one and how many links it had.
+///
+/// Both happen under the links' lock. A link is stored under the same lock and
+/// only for the current grant, so one made under the new grant always comes
+/// after this, and one made under the old grant never does.
+pub fn replace_grant(
+    root: &Path,
+    grant: &config::Grant,
+) -> io::Result<(Option<config::Grant>, usize)> {
+    let _lock = lock(root)?;
+    let replaced = config::load_grant(root, &grant.app).ok();
+    let links = replaced
+        .as_ref()
+        .and_then(|old| load(root, old).ok())
+        .map_or(0, |links| links.len());
+    config::write_private(
+        &config::app_path(root, &grant.app)?,
+        &serde_json::to_vec_pretty(grant)?,
+    )?;
+    remove_stored(root, &grant.app)?;
+    Ok((replaced, links))
+}
+
+/// Removes the stored links of `app`, with their keys, once the grant they were
+/// made under has been revoked.
+pub fn forget(root: &Path, app: &str) -> io::Result<()> {
+    let _lock = lock(root)?;
+    remove_stored(root, app)
+}
+
+fn remove_stored(root: &Path, app: &str) -> io::Result<()> {
+    match std::fs::remove_file(store_path(root, app)?) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// The browsers linked under `grant`.
+pub fn linked(root: &Path, grant: &config::Grant) -> io::Result<Vec<Link>> {
+    load(root, grant)
+}
+
 /// Changes an app's links while holding the store's lock: `link`, `unlink` and
 /// the service are separate processes.
 fn change<T>(
@@ -111,17 +171,7 @@ fn change<T>(
     grant: &config::Grant,
     edit: impl FnOnce(&mut Vec<Link>) -> T,
 ) -> io::Result<T> {
-    let mut waited = Duration::ZERO;
-    let _lock = loop {
-        match config::lock(root, "links.lock") {
-            Ok(lock) => break lock,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock && waited < LOCK_WAIT => {
-                std::thread::sleep(Duration::from_millis(20));
-                waited += Duration::from_millis(20);
-            }
-            Err(error) => return Err(error),
-        }
-    };
+    let _lock = lock(root)?;
     // A caller may hold a grant that was replaced while it waited (a link task of
     // the old grant, a `link` that was talking to the relay): its links are not
     // the current grant's, so it must not write over them.

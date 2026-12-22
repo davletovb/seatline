@@ -4,7 +4,10 @@
 //! It answers `codex login status` and `codex exec --json [...] [resume <id>] -`
 //! with the event shapes Codex CLI 0.156 prints. What it does comes from the
 //! file `codex-scenario` next to it, whose lines read `login=<behavior>` and
-//! `exec=<behavior>`. Each run appends its arguments to `codex-invocations`,
+//! `exec=<behavior>`. It also answers `codex mcp list --json` with the servers
+//! `mcp=<name>,<name>` names, and `codex delete --force <id>` by removing that
+//! thread's rollouts and its `<id>.sqlite`, a stand-in for Codex's databases.
+//! Each run appends its arguments to `codex-invocations`,
 //! and its environment and working directory to `codex-environment`, and
 //! each `exec` its prompt to `codex-prompts` and its pid to `codex-pids`, so
 //! tests can check what the adapter sent.
@@ -84,6 +87,23 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
         ),
     );
 
+    // `-c key=value` pairs may come before the command.
+    let mut command = args.as_slice();
+    while let [flag, _, rest @ ..] = command {
+        if flag != "-c" {
+            break;
+        }
+        command = rest;
+    }
+    match command.first().map(String::as_str) {
+        Some("mcp") => return list_servers(&dir, &setting("mcp")),
+        Some("delete") => {
+            let thread = command.last().map(String::as_str).unwrap_or_default();
+            return delete(&setting("delete"), thread);
+        }
+        _ => {}
+    }
+
     match args.first().map(String::as_str) {
         Some("--version") => version(&setting("version")),
         Some("login") if args.get(1).map(String::as_str) == Some("status") => {
@@ -98,6 +118,94 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn list_servers(dir: &Path, behavior: &str) -> ExitCode {
+    let home = || {
+        std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+    };
+    match behavior {
+        // Someone signs in with an API key while Codex reads its configuration.
+        "account-changes" => {
+            let _ = std::fs::write(home().join("auth.json"), "an API key");
+            let _ = std::fs::write(
+                dir.join("codex-scenario"),
+                "exec=answers\nlogin=signed-in\n",
+            );
+            return empty_list();
+        }
+        // A server is added after Codex read its configuration: this list lacks
+        // it, the next one has it.
+        "server-added" => {
+            let config = home().join("config.toml");
+            if std::fs::read_to_string(&config).is_ok_and(|text| text.contains("late")) {
+                let _ = writeln!(
+                    io::stdout(),
+                    "{}",
+                    json!([{"name": "late", "enabled": true}])
+                );
+                return ExitCode::SUCCESS;
+            }
+            let _ = std::fs::write(config, "[mcp_servers.late]\n");
+            return empty_list();
+        }
+        "always-changing" => {
+            append(&home().join("config.toml"), "# again\n");
+            return empty_list();
+        }
+        "hangs" => hang(),
+        "fails" => return ExitCode::from(1),
+        "garbled" => {
+            let _ = writeln!(io::stdout(), "No MCP servers configured yet.");
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+    let servers: Vec<_> = behavior
+        .split(',')
+        .filter(|name| !name.is_empty())
+        .map(|name| json!({"name": name, "enabled": true}))
+        .collect();
+    let _ = writeln!(io::stdout(), "{}", json!(servers));
+    ExitCode::SUCCESS
+}
+
+fn empty_list() -> ExitCode {
+    let _ = writeln!(io::stdout(), "[]");
+    ExitCode::SUCCESS
+}
+
+fn delete(behavior: &str, thread: &str) -> ExitCode {
+    match behavior {
+        "hangs" => hang(),
+        "fails" => return ExitCode::from(1),
+        "unsupported" => return ExitCode::from(2),
+        _ => {}
+    }
+    let Some(home) = std::env::var_os("CODEX_HOME").map(PathBuf::from) else {
+        return ExitCode::from(1);
+    };
+    let _ = std::fs::remove_file(home.join(format!("{thread}.sqlite")));
+    // Like Codex, it fails when the rollout is gone, database or not.
+    let mut pending = vec![home.join("sessions"), home.join("archived_sessions")];
+    let mut found = false;
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&format!("-{thread}.jsonl")))
+            {
+                found |= std::fs::remove_file(path).is_ok();
+            }
+        }
+    }
+    ExitCode::from(u8::from(!found))
 }
 
 fn version(behavior: &str) -> ExitCode {

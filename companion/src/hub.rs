@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -283,12 +283,7 @@ pub fn start_joinable(
     root: PathBuf,
     telemetry: Option<Arc<dyn Sink>>,
 ) -> io::Result<(SyncSender<Command>, std::thread::JoinHandle<()>)> {
-    let ledger = root.join("sessions.json");
-    let sessions = match std::fs::read(&ledger) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Sessions::default(),
-        Err(error) => return Err(error),
-    };
+    let sessions = load_sessions(&root)?;
     let policy = Policy::load(&root)?;
     let ledger = Ledger::new(root.clone(), sessions.clone())?;
     let (send, receive) = mpsc::sync_channel(128);
@@ -316,6 +311,35 @@ pub fn start_joinable(
         .run(receive);
     });
     Ok((send, thread))
+}
+
+/// The stored conversations. A file that cannot be understood is set aside,
+/// not deleted, and the broker goes on without it: applications start new
+/// conversations in place of the ones it named, where refusing to run would
+/// stop every application until someone moved the file by hand.
+fn load_sessions(root: &Path) -> io::Result<Sessions> {
+    let path = root.join("sessions.json");
+    let named = |error: io::Error| {
+        io::Error::new(error.kind(), format!("cannot read sessions.json: {error}"))
+    };
+    let damage = match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(sessions) => return Ok(sessions),
+            Err(damage) => damage,
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Sessions::default()),
+        Err(error) => return Err(named(error)),
+    };
+    let aside = root.join(format!(
+        "sessions.damaged-{}.json",
+        &config::random_token()?[..8]
+    ));
+    std::fs::rename(&path, &aside).map_err(named)?;
+    eprintln!(
+        "Seatline: sessions.json is damaged ({damage}); it was moved to {} and earlier conversations cannot be continued",
+        aside.display()
+    );
+    Ok(Sessions::default())
 }
 
 struct Hub {
@@ -1201,7 +1225,10 @@ impl Hub {
                 None => Layout::new(namespace),
             };
             let provider: Box<dyn Provider> = match request.provider.as_str() {
-                "codex" => Box::new(codex::Codex::installed(&layout)),
+                "codex" => Box::new(
+                    codex::Codex::installed(&layout)
+                        .without_usage_upload(self.policy.codex_skip_usage_upload),
+                ),
                 "claude" => Box::new(
                     claude::Claude::installed(&layout)
                         .with_isolated_launch(self.policy.claude_isolation),

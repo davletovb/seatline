@@ -83,6 +83,7 @@ reasons!(
     CLEANUP_BACKLOG_FULL,
     // Raised by clients of the broker.
     COMPANION_DISCONNECTED,
+    COMPANION_START_FAILED,
     REMOTE_PROVIDER_FAILED,
     CONSUMER_TOO_SLOW,
 );

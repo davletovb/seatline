@@ -95,3 +95,23 @@ pub fn session_of(updates: &[Update]) -> Option<String> {
         _ => None,
     })
 }
+
+/// Takes away this user's right to read `path` while `work` runs. Nothing is
+/// unreadable to root, so then the second result is false.
+#[cfg(unix)]
+pub fn without_access<T>(path: &std::path::Path, work: impl FnOnce() -> T) -> (T, bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).unwrap().permissions();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let enforced = if path.is_dir() {
+        std::fs::read_dir(path).is_err()
+    } else {
+        std::fs::File::open(path).is_err()
+    };
+    let result = work();
+    // Root may have removed it.
+    if path.exists() {
+        std::fs::set_permissions(path, mode).unwrap();
+    }
+    (result, enforced)
+}

@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 
 use seatline_core::backlog::{self, Admission, Backlog};
 use seatline_core::exchange::{Exchange, Scripted, Update};
-use seatline_core::protocol::ErrorCode;
+use seatline_core::protocol::{ErrorCode, Failure};
 use seatline_core::turn::Turn;
 use serde_json::{Value, json};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -352,18 +352,20 @@ impl Drop for Remote {
 }
 
 /// Why a connection could not be made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum Refusal {
     /// The app has no grant, or the broker would not have it.
     NotAuthorized,
     /// The broker has all the connections it serves.
     Busy,
-    /// No broker could be reached, or it hung up.
+    /// No broker could be reached or started, for the reason given.
+    NotStarted(Failure),
+    /// The broker hung up.
     Unreachable,
 }
 
 impl Refusal {
-    fn update(self) -> Update {
+    fn update(&self) -> Update {
         match self {
             Self::NotAuthorized => Update::Failed(wire::failure(
                 ErrorCode::InvalidRequest,
@@ -375,6 +377,7 @@ impl Refusal {
                 wire::reason::QUEUE_FULL,
                 true,
             )),
+            Self::NotStarted(failure) => Update::Failed(*failure),
             Self::Unreachable => disconnected(),
         }
     }
@@ -443,8 +446,8 @@ impl Worker {
                 Step::Frame(Some(Ok(frame))) => self.frame(&frame),
                 Step::Frame(Some(Err(_)) | None) => self.lose_connection(),
                 Step::Connected(Ok(Ok(conn))) => self.connected(conn),
-                Step::Connected(Ok(Err(refusal))) => self.refuse_waiting(refusal),
-                Step::Connected(Err(_)) => self.refuse_waiting(Refusal::Unreachable),
+                Step::Connected(Ok(Err(refusal))) => self.refuse_waiting(&refusal),
+                Step::Connected(Err(_)) => self.refuse_waiting(&Refusal::Unreachable),
             }
         }
     }
@@ -543,7 +546,7 @@ impl Worker {
 
     /// The connection could not be made: the requests that waited for it end
     /// as the refusal says, and the next request tries again.
-    fn refuse_waiting(&mut self, refusal: Refusal) {
+    fn refuse_waiting(&mut self, refusal: &Refusal) {
         self.link = Link::Down;
         self.waiting.clear();
         for (_, route) in self.routes.drain() {
@@ -630,7 +633,7 @@ async fn establish(app: String, root: Option<PathBuf>) -> Result<Conn, Refusal> 
     let grant = config::load_grant(&root, &app).map_err(|_| Refusal::NotAuthorized)?;
     let mut stream = client::connect(&root)
         .await
-        .map_err(|_| Refusal::Unreachable)?;
+        .map_err(|error| Refusal::NotStarted(client::connection_failure(&error)))?;
     let hello = tokio::time::timeout(IO_TIMEOUT, async {
         wire::write_frame(
             &mut stream,
