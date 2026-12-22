@@ -321,10 +321,10 @@ from the broker and keep running until Chrome closes their port.
 
 Codex uploads its own usage analytics after each answer, before it exits, and a
 turn that keeps its conversation ends only when Codex has exited. On a network
-where that upload fails slowly, this took over four seconds. With
-`"codex_skip_usage_upload": true` in `scheduling.json` (read when the broker
-starts) Codex runs with `analytics.enabled=false`. It is off by default, because
-whether Codex reports its usage is the owner's to decide. A metrics exporter set
+where that upload fails slowly, this took over four seconds. So the broker runs
+Codex with `analytics.enabled=false`. To let Codex report the usage of Seatline's
+turns, set `"codex_skip_usage_upload": false` in `scheduling.json` (read when the
+broker starts). Codex runs outside Seatline are not affected. A metrics exporter set
 up in Codex's own `[otel]` settings is not touched.
 
 ## Claude launch isolation

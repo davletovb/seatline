@@ -72,8 +72,8 @@ pub struct Policy {
     /// limit: it lives here because this is the owner's one broker-wide file.
     pub claude_isolation: bool,
     /// Start Codex with its own usage analytics off, which it otherwise uploads
-    /// after each answer before the turn can end. Off by default: what Codex
-    /// reports is the owner's to decide.
+    /// after each answer before the turn can end. On by default; `false` lets
+    /// Codex upload it.
     pub codex_skip_usage_upload: bool,
 }
 
@@ -88,7 +88,7 @@ impl Default for Policy {
             interactive_burst: 3,
             queue_timeout_ms: 30_000,
             claude_isolation: false,
-            codex_skip_usage_upload: false,
+            codex_skip_usage_upload: true,
         }
     }
 }
@@ -224,12 +224,14 @@ mod tests {
     }
 
     #[test]
-    fn codex_uploads_its_usage_unless_the_owner_says_otherwise() {
-        assert!(!Policy::default().codex_skip_usage_upload);
-        assert_eq!(Policy::default().limits()["codex_skip_usage_upload"], 0);
-        let on: Policy = serde_json::from_str(r#"{"codex_skip_usage_upload":true}"#).unwrap();
-        assert!(on.validate().is_ok());
-        assert_eq!(on.limits()["codex_skip_usage_upload"], 1);
+    fn codex_s_usage_upload_is_skipped_unless_the_owner_wants_it() {
+        assert_eq!(Policy::default().limits()["codex_skip_usage_upload"], 1);
+        // A file that says nothing about it leaves it skipped.
+        let silent: Policy = serde_json::from_str(r#"{"max_running":4}"#).unwrap();
+        assert!(silent.codex_skip_usage_upload);
+        let upload: Policy = serde_json::from_str(r#"{"codex_skip_usage_upload":false}"#).unwrap();
+        assert!(upload.validate().is_ok());
+        assert_eq!(upload.limits()["codex_skip_usage_upload"], 0);
     }
 
     #[test]

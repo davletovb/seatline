@@ -309,8 +309,8 @@ impl Codex {
 
     /// Starts Codex with its own usage analytics off (`analytics.enabled=false`),
     /// which it otherwise uploads after the answer and before it exits, holding
-    /// up the end of the turn. Off unless asked for: whether Codex reports its
-    /// usage is the user's to decide.
+    /// up the end of the turn. Off unless asked for, which the broker does
+    /// unless its owner says otherwise.
     #[must_use]
     pub fn without_usage_upload(mut self, enabled: bool) -> Self {
         self.skip_usage_upload = enabled;

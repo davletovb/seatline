@@ -49,11 +49,12 @@ Optional owner configuration lives in `scheduling.json` beside the broker's gran
   "max_cleanup_running": 2,
   "interactive_burst": 3,
   "queue_timeout_ms": 30000,
-  "claude_isolation": false
+  "claude_isolation": false,
+  "codex_skip_usage_upload": true
 }
 ```
 
-`claude_isolation` is the one setting that is not a limit; see [Claude launch isolation](#claude-launch-isolation-i-06). `max_app_running` and `max_provider_running` can be raised; see below.
+`claude_isolation` and `codex_skip_usage_upload` are not limits; see [Claude launch isolation](#claude-launch-isolation-i-06) and [Codex's usage upload](#codexs-usage-upload). `max_app_running` and `max_provider_running` can be raised; see below.
 
 The global ceiling covers **all** classes. App/provider limits apply **within each class**, so two long generations no longer occupy the readiness allowance. Generation's global allowance is `max(1, max_running - max_readiness_running)`: six by default, leaving readiness capacity. Cleanup has a separate two-job ceiling and uses available global capacity. Smaller global limits still win over class limits. The hard ceilings are 8 globally, 8 per app/provider/class (the defaults stay at 2; see [Raising the per-app and per-provider limits](#raising-the-per-app-and-per-provider-limits-i-08)), 2 readiness jobs, 2 cleanup jobs, an interactive burst of 1–8, and a queue timeout of 1–900,000 ms. The queue remains capped at 64 requests globally and 8 per app; session caps remain 10,000 globally and 2,000 per app. Effective policy and worker limits appear in the broker telemetry record.
 
@@ -114,7 +115,7 @@ Tests: the validation (the defaults, each value up to 8 accepted, 0 and 9 refuse
 
 ## Codex's usage upload
 
-`"codex_skip_usage_upload": true` starts Codex with its own usage analytics off, so that a turn does not wait for their upload. Off by default and read at startup; the telemetry record reports it as `limits.codex_skip_usage_upload`. See the [companion's README](../companion/README.md#codexs-usage-upload). The same switch for Claude (I-11) has not been taken up.
+The broker starts Codex with its own usage analytics off, so that a turn does not wait for their upload: `codex_skip_usage_upload` is on by default, by the owner's decision of 2026-12-22. `"codex_skip_usage_upload": false` lets Codex upload them. Read at startup; the telemetry record reports it as `limits.codex_skip_usage_upload`. See the [companion's README](../companion/README.md#codexs-usage-upload). The same switch for Claude (I-11) has not been taken up.
 
 ## Claude launch isolation (I-06)
 
