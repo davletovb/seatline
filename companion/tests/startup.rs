@@ -1,8 +1,9 @@
 //! Starting the broker when several clients need one at once (D-02), with the
 //! real companion: clients that arrive together with no broker running cause
 //! one start, not one each; a claim whose holder never starts a broker, or
-//! goes away, is recovered from; and a companion that cannot be started is
-//! reported at once.
+//! goes away, is recovered from; a companion that cannot be started, or that
+//! refuses to run, is reported at once; and the broker is out of reach of a
+//! Ctrl+C meant for the client that started it.
 //!
 //! One test runs every case in turn, and the scripts that count starts are
 //! written before anything is started: a script that is still open for writing
@@ -66,6 +67,17 @@ fn stop(log: &Path) {
     }
 }
 
+/// The process group of `pid`.
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods)] // Asks the system's `ps`.
+fn process_group(pid: &str) -> String {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "pgid=", "-p", pid])
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
 fn connect_all(root: &Path, startup: &Startup, clients: usize) -> Vec<Duration> {
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(clients));
     let threads: Vec<_> = (0..clients)
@@ -119,6 +131,17 @@ fn clients_that_need_a_broker_together_start_one_and_every_failure_recovers() {
         "a broker holds its lock"
     );
     assert!(took.iter().all(|took| *took < Duration::from_secs(5)));
+    // A terminal's Ctrl+C goes to the process group in front, which the broker
+    // must not be in: it serves other applications too.
+    #[cfg(unix)]
+    {
+        let broker = &starts(&log)[0];
+        assert_eq!(&process_group(broker), broker);
+        assert_ne!(
+            process_group(broker),
+            process_group(&std::process::id().to_string())
+        );
+    }
     #[cfg(unix)]
     stop(&log);
     let _ = std::fs::remove_dir_all(&root);
@@ -187,6 +210,51 @@ fn clients_that_need_a_broker_together_start_one_and_every_failure_recovers() {
     assert!(began.elapsed() < Duration::from_secs(2));
     // And the claim it held is free for the next client.
     assert!(startup::claim(&root).unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&root);
+
+    // So is one that will not run with the owner's settings, with what is wrong.
+    #[cfg(unix)]
+    std::fs::write(&log, "").unwrap();
+    let root = data_dir("refuses");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("scheduling.json"), "{\"max_app_running\": 4,}").unwrap();
+    let began = Instant::now();
+    let error = runtime()
+        .block_on(client::connect_with(&root, &startup))
+        .map(drop)
+        .unwrap_err();
+    assert!(startup::is_refusal(&error), "{error}");
+    assert!(error.to_string().contains("scheduling.json"), "{error}");
+    assert!(error.to_string().contains("line 1"), "{error}");
+    assert!(began.elapsed() < Duration::from_secs(2));
+    #[cfg(unix)]
+    assert_eq!(starts(&log).len(), 1, "it was started again");
+    // Once that is put right the next client has its broker, and the old
+    // reason is gone.
+    std::fs::write(root.join("scheduling.json"), "{\"max_app_running\": 4}").unwrap();
+    connect_all(&root, &startup, 1);
+    assert!(!root.join(startup::FAILURE_FILE).exists());
+    #[cfg(unix)]
+    stop(&log);
+    let _ = std::fs::remove_dir_all(&root);
+
+    // A damaged list of conversations doesn't stop the broker. It is kept.
+    let root = data_dir("damaged");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("sessions.json"), "{\"conversations\": [").unwrap();
+    connect_all(&root, &startup, 1);
+    let aside: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.to_string_lossy().starts_with("sessions.damaged-")
+        })
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+        .collect();
+    assert_eq!(aside, ["{\"conversations\": ["]);
+    #[cfg(unix)]
+    stop(&log);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&scripts);
 }

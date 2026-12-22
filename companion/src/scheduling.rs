@@ -91,9 +91,15 @@ impl Default for Policy {
 impl Policy {
     pub(crate) fn load(root: &Path) -> io::Result<Self> {
         let policy = match std::fs::read(root.join("scheduling.json")) {
-            Ok(bytes) => serde_json::from_slice::<Self>(&bytes).map_err(io::Error::other)?,
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes)
+                .map_err(|e| io::Error::other(format!("scheduling.json is not valid: {e}")))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
-            Err(e) => return Err(e),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot read scheduling.json: {e}"),
+                ));
+            }
         };
         policy.validate()?;
         Ok(policy)
@@ -134,7 +140,9 @@ impl Policy {
             || !(1..=8).contains(&self.interactive_burst)
             || !(1..=900_000).contains(&self.queue_timeout_ms)
         {
-            return Err(io::Error::other("invalid scheduling policy"));
+            return Err(io::Error::other(
+                "scheduling.json is not valid: a limit is out of range",
+            ));
         }
         Ok(())
     }

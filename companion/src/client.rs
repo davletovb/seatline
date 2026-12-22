@@ -16,7 +16,7 @@ use interprocess::local_socket::{
     tokio::{Stream, prelude::*},
 };
 use seatline_core::exchange::{Exchange, Scripted, Timeouts, Update};
-use seatline_core::protocol::{Capabilities, ErrorCode};
+use seatline_core::protocol::{Capabilities, ErrorCode, Failure};
 use seatline_core::turn::Turn;
 use seatline_providers::{Cleanup, Provider};
 use serde_json::{Value, json};
@@ -49,9 +49,27 @@ pub async fn connect_with(root: &Path, startup: &Startup) -> io::Result<Stream> 
         || async { Stream::connect(socket_name(root)?).await },
         || startup::claim(root),
         || startup::start_companion(root, startup),
-        startup::exited,
+        |child| startup::fate(root, child),
     )
     .await
+}
+
+/// What an application is told when the broker cannot be reached: a broker that
+/// refuses to run ([`startup::is_refusal`]) will refuse again, so trying
+/// again is not suggested.
+pub(crate) fn connection_failure(error: &io::Error) -> Failure {
+    if startup::is_refusal(error) {
+        return wire::failure(
+            ErrorCode::ProviderFailed,
+            wire::reason::COMPANION_START_FAILED,
+            false,
+        );
+    }
+    wire::failure(
+        ErrorCode::ProviderFailed,
+        wire::reason::COMPANION_DISCONNECTED,
+        true,
+    )
 }
 
 pub struct RemoteProvider {
@@ -323,15 +341,8 @@ impl RemoteExchange {
                     forward_updates(stream, &send, capacity, cancellations).await
                 })
             })();
-            if result.is_err() {
-                let _ = send.send((
-                    Update::Failed(wire::failure(
-                        ErrorCode::ProviderFailed,
-                        "COMPANION_DISCONNECTED",
-                        true,
-                    )),
-                    None,
-                ));
+            if let Err(error) = result {
+                let _ = send.send((Update::Failed(connection_failure(&error)), None));
             }
         });
         Box::new(Self {

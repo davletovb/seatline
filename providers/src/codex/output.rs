@@ -263,6 +263,22 @@ pub(super) fn parse_version_capabilities(output: &[u8]) -> Option<VersionCapabil
     None
 }
 
+/// The enabled servers `codex mcp list --json` names. `None` when the output
+/// isn't such a list, or names one that `-c mcp_servers.<name>.enabled=false`
+/// can't address: Codex splits that key at its dots and knows no quoting.
+pub(super) fn parse_servers(output: &[u8]) -> Option<Vec<String>> {
+    let listed: Vec<Value> = serde_json::from_slice(output).ok()?;
+    listed
+        .iter()
+        .filter(|server| server.get("enabled") != Some(&Value::Bool(false)))
+        .map(|server| {
+            let name = server.get("name")?.as_str()?;
+            let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_';
+            (!name.is_empty() && name.bytes().all(plain)).then(|| name.to_owned())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,6 +493,33 @@ mod tests {
         let secret = "unexpected status 401 Unauthorized: Incorrect API key provided: sk-abc***xyz";
         let error = turn_failure(secret);
         assert_eq!(error.code, ErrorCode::ProviderNotAuthenticated);
+    }
+
+    #[test]
+    fn listed_servers_are_named_only_when_every_enabled_one_can_be_switched_off() {
+        let parse = |text: &str| parse_servers(text.as_bytes());
+        assert_eq!(parse("[]\n"), Some(vec![]));
+        assert_eq!(
+            parse(
+                r#"[{"name":"a_1","enabled":true},{"name":"off","enabled":false},{"name":"b-2"}]"#
+            ),
+            Some(vec!["a_1".to_owned(), "b-2".to_owned()])
+        );
+        // One that is off already doesn't need a name we can use.
+        assert_eq!(parse(r#"[{"name":"b c","enabled":false}]"#), Some(vec![]));
+        for refused in [
+            "",
+            "No MCP servers configured yet.",
+            "{}",
+            r#"[{"name":"a""#,
+            r#"[{"enabled":true}]"#,
+            r#"[{"name":"","enabled":true}]"#,
+            r#"[{"name":"b c","enabled":true}]"#,
+            r#"[{"name":"a.b","enabled":true}]"#,
+            r#"[{"name":"a=1","enabled":true}]"#,
+        ] {
+            assert_eq!(parse(refused), None, "{refused}");
+        }
     }
 
     #[test]

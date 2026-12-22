@@ -222,6 +222,16 @@ impl FakeCodex {
         .expect("write the scenario");
     }
 
+    /// Adds a line to the scenario, such as `mcp=docs` or `delete=fails`.
+    pub fn also(&self, setting: &str) {
+        let scenario = self.read("codex-scenario");
+        std::fs::write(
+            self.dir.join("codex-scenario"),
+            format!("{scenario}{setting}\n"),
+        )
+        .expect("write the scenario");
+    }
+
     /// The Codex adapter, pointed at this directory, with short limits.
     pub fn adapter(&self) -> Codex {
         self.adapter_with(TEST_LIMITS)

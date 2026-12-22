@@ -38,7 +38,7 @@ Fallback scanning visits the entire shared transcript directory instead of silen
 
 `generation` (`send`, `send_ready`, `send_ready_with_policy`), `readiness` (`status`, `readiness`, `prepare`) and `cleanup` (`forget`, `cleanup`) have distinct limits. Ready requests rotate across apps; FIFO order is retained within an app and priority tier. Readiness and requests explicitly marked interactive receive preference for a bounded burst, after which eligible regular work must be admitted. Priorities do not preempt an already running request, bypass continuation/cleanup exclusion, or extend a queue deadline. A busy provider can still make a short generation wait for a generation slot.
 
-Optional owner configuration lives in `scheduling.json` beside the broker's grants. It is read on startup; unknown fields and values outside the documented ceilings fail startup. The default is:
+Optional owner configuration lives in `scheduling.json` beside the broker's grants. It is read on startup; unknown fields and values outside the documented ceilings fail startup, and the client that started the broker reports which at once. The default is:
 
 ```json
 {

@@ -278,6 +278,22 @@ fn release_broker(
 type RelaySocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// The longest message taken from the relay. The WebSocket library enforces it
+/// while it reads, so a relay cannot make the helper hold more than this.
+const MAX_RELAY_MESSAGE: usize = 768 * 1024;
+
+/// The relay's own words, made safe to print: a terminal would act on control
+/// characters, and some of those can do more than spoil the line.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|character| match character {
+            '"' | '\'' | '\\' => character,
+            _ if character.escape_debug().len() > 1 => char::REPLACEMENT_CHARACTER,
+            _ => character,
+        })
+        .collect()
+}
+
 /// Connects to the relay with Nagle's algorithm off.
 ///
 /// Every event is sent as its own small encrypted frame. With Nagle on, a
@@ -289,7 +305,10 @@ type RelaySocket =
 async fn connect_relay(
     endpoint: &str,
 ) -> Result<(RelaySocket, tungstenite::handshake::client::Response), Box<tungstenite::Error>> {
-    tokio_tungstenite::connect_async_with_config(endpoint, None, true)
+    let limits = tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_RELAY_MESSAGE))
+        .max_frame_size(Some(MAX_RELAY_MESSAGE));
+    tokio_tungstenite::connect_async_with_config(endpoint, Some(limits), true)
         .await
         .map_err(Box::new)
 }
@@ -388,7 +407,7 @@ async fn connection(
                         Message::Text(text) => text,
                         Message::Close(frame) => {
                             let (code, reason) = frame
-                                .map(|frame| (u16::from(frame.code), frame.reason.to_string()))
+                                .map(|frame| (u16::from(frame.code), printable(&frame.reason)))
                                 .unwrap_or((1005, String::new()));
                             let description = format!("relay closed the connection ({code} {reason})");
                             // 1008 is the relay's policy refusal: expired pairing, refused credential.
@@ -396,7 +415,7 @@ async fn connection(
                         },
                         _ => continue,
                     };
-                    if text.len()>768*1024 { return Err(End::retry("relay frame too large")); }
+                    if text.len() > MAX_RELAY_MESSAGE { return Err(End::retry("relay frame too large")); }
                     let value: Value = serde_json::from_str(&text)?;
                     match value["type"].as_str() {
                         Some(kind @ ("ready"|"peer")) => {
@@ -908,5 +927,57 @@ mod tests {
             attribute_escaped("https://a/?x=\"><script>'&"),
             "https://a/?x=&quot;&gt;&lt;script&gt;&#39;&amp;"
         );
+    }
+
+    #[test]
+    fn a_relay_s_close_reason_cannot_drive_the_terminal() {
+        assert_eq!(
+            printable("4001: it's \"taken\" \\ déjà vu ✓"),
+            "4001: it's \"taken\" \\ déjà vu ✓"
+        );
+        // Escape sequences, line breaks, C1 controls, and direction overrides.
+        for hostile in [
+            "\x1b]0;t\x07",
+            "a\r\nb",
+            "\u{9b}2J",
+            "\u{202e}abc",
+            "\u{200b}",
+        ] {
+            let shown = printable(hostile);
+            assert!(shown.contains('\u{fffd}'), "{shown:?}");
+            assert!(
+                !shown.contains(['\x1b', '\x07', '\r', '\n', '\u{9b}', '\u{202e}', '\u{200b}']),
+                "{shown:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_helper_does_not_take_in_more_than_a_message_from_its_relay() {
+        for (size, taken) in [(MAX_RELAY_MESSAGE, true), (MAX_RELAY_MESSAGE + 1, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+            let relay = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = socket.send(Message::text("x".repeat(size))).await;
+                // Stay until the helper has read it, or hung up.
+                let _ = socket.next().await;
+            });
+            let (mut socket, _) = connect_relay(&endpoint).await.unwrap();
+            let message = tokio::time::timeout(Duration::from_secs(20), socket.next())
+                .await
+                .expect("the message arrives, or is refused")
+                .unwrap();
+            assert_eq!(message.is_ok(), taken, "{size} bytes");
+            if let Err(refused) = message {
+                assert!(
+                    matches!(refused, tungstenite::Error::Capacity(_)),
+                    "{refused}"
+                );
+            }
+            drop(socket);
+            relay.await.unwrap();
+        }
     }
 }

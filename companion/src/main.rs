@@ -15,7 +15,7 @@ use seatline_companion::{
     PROTOCOL_VERSION, client,
     config::{self, Grant, NativeAdapter},
     control::{self, Outcome},
-    hub, telemetry, wire,
+    hub, startup, telemetry, wire,
 };
 use seatline_core::telemetry::Sink;
 use serde_json::{Value, json};
@@ -50,7 +50,16 @@ fn run() -> io::Result<()> {
                 std::fs::remove_file(root.join("broker.sock"))?;
             }
             let telemetry = telemetry::from_env();
-            let (hub, hub_thread) = hub::start_joinable(root.clone(), telemetry.clone())?;
+            let (hub, hub_thread) = match hub::start_joinable(root.clone(), telemetry.clone()) {
+                Ok(started) => started,
+                Err(error) => {
+                    // The client that started this broker discards its output.
+                    startup::record_failure(&root, &error);
+                    eprintln!("Seatline: {error}");
+                    std::process::exit(startup::FAILED_EXIT);
+                }
+            };
+            startup::clear_failure(&root);
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;

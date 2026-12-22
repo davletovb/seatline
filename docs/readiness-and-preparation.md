@@ -66,7 +66,7 @@ Before reuse, the adapter revalidates its workspace and fingerprints the executa
 
 | Adapter | Watched account/configuration inputs |
 | --- | --- |
-| Codex | Effective `CODEX_HOME` or home `.codex`: `auth.json`, `config.toml`, additional `*.config.toml` files and the directory; current tool-isolation capabilities. |
+| Codex | Effective `CODEX_HOME` or home `.codex`: `auth.json`, `config.toml`, additional `*.config.toml` files and the directory. Tool servers are not part of readiness: every restricted turn asks `codex mcp list` for them and switches each off, and is refused if that fails. |
 | Claude | Effective config directory: `.credentials.json`, `settings.json`, `settings.local.json` and directory identity. Account/auth fields from home `.claude.json`, or `CLAUDE_CONFIG_DIR/.claude.json` for a relocated profile. |
 | Gemini | Home `.gemini/oauth_creds.json`, `settings.json`, and Antigravity CLI `auth.json`/`config.json`/`settings.json`. |
 | Grok | Effective `GROK_AUTH_PATH`, `GROK_HOME/auth.json`, or home `.grok/auth.json`. |
