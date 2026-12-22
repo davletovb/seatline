@@ -148,7 +148,17 @@ pub enum Fate {
 }
 
 /// The right to start the companion, held until dropped.
-pub struct Claim(#[allow(dead_code)] std::fs::File);
+pub struct Claim(std::fs::File);
+
+impl Drop for Claim {
+    /// Closing the file frees the lock only once every copy of it is closed, and
+    /// a companion that could not be started may leave one for a moment: macOS
+    /// reports the failure before the process it had begun to make is gone.
+    /// Unlocking frees it for all of them.
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
 
 /// Tries to take the start claim: `None` when another client holds it.
 pub fn claim(root: &Path) -> io::Result<Option<Claim>> {
@@ -314,6 +324,22 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+
+    #[test]
+    fn a_dropped_claim_is_free_even_while_a_copy_of_its_file_is_open() {
+        let root = std::env::temp_dir().join(format!(
+            "seatline-claim-{}",
+            &config::random_token().unwrap()[..12]
+        ));
+        let held = claim(&root).unwrap().expect("the claim was free");
+        // What a process that is just being created has of it.
+        let copy = held.0.try_clone().unwrap();
+        assert!(claim(&root).unwrap().is_none());
+        drop(held);
+        assert!(claim(&root).unwrap().is_some(), "the copy still holds it");
+        drop(copy);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     /// A broker that comes up `after` its start, shared by the clients of a
     /// test, and the claim they contend for.
